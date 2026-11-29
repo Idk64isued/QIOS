@@ -470,6 +470,16 @@ can't download alongside yet.
   the result with an identity modelview, which `gles_unbind_arrays` restores. Weights are not renormalised (ES 1.1
   does not); an out-of-range index contributes nothing; any failure leaves the draw unskinned. The capability
   queries answer 0 while it is off, which is what classic Monopoly depends on since update 92.
+- `patches/qemu-ios/0040`: the same read cache for the A4 devices, which never had one. 0015 lives in the NAND
+  image layer, and the iPhone 4, the iPad and the iPod touch 4G do not go through it at all — they read flash
+  through `hw/arm/s5l8930_iop.c`, straight to the block layer, so every page stalled the virtual CPU and the same
+  pages were read again forever. iOS 7 spent a quarter of its time there. The cache is keyed by (bus, CE, page)
+  and holds stored pages exactly as `blk_pread` returns them, before the XOR and blank checks; a program or an
+  erase forgets the pages it touched, so a stale page can never be handed back. It is sized by a byte budget
+  (32 MB, `NAND_CACHE_BUDGET_BYTES`) rather than a slot count, because these parts do not agree on a page size —
+  a fixed 8192 slots would be 35 MB on a 4 KB part and 70 MB on an 8 KB one. `IT_NAND_CACHE` still overrides it
+  with an explicit slot count, 0 to turn it off, and with diagnostics on the log prints the hit rate now and then.
+
 - `guest-helper/lt-locate.S`: sets the device's location through CoreLocation's `CLSimulationManager` (as Xcode's
   DTSimulateLocation does), for boards without a GPS receiver on iOS 5+. The one helper `build.py` signs: an ad-hoc
   `ldid -S`-style signature carrying `com.apple.locationd.simulation`, which locationd requires. Its strings sit at

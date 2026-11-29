@@ -3,6 +3,16 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 3
+
+**Fixed**
+- **iOS 7 and the other A4 devices were waiting on storage, and now they remember.** A quarter of iOS 7's time went
+  on reading the emulated flash. Every one of those reads stops the whole emulated phone until it finishes, and the
+  iPhone 4, the iPad and the iPod touch 4G were re-reading the same pages forever: the cache that makes this quick
+  has been there since update 15, but it sits in a layer those three devices do not use. They now have their own.
+  It should help iOS 4, 5, 6 and 7 on all of them, not just iOS 7, and the log prints its hit rate so we can see
+  whether it is earning its keep. Emulator patch 0040.
+
 ## Halcyon DP 2
 
 **Fixed**

@@ -1,0 +1,227 @@
+From abe0e254b94f3b9116ac5fd7bc98de13cd415d4f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 11:48:24 -0700
+Subject: [PATCH] ios: a NAND read cache for the A4 devices
+
+The iPhone 4, the iPad and the iPod touch 4G read flash through
+hw/arm/s5l8930_iop.c, which went straight to the block layer: the read
+cache added to nand-image.c in patch 0015 never covered them, so every
+page these devices read stalled the vCPU on a blocking blk_pread, and
+the same pages were read again forever. iOS 7 spent a quarter of its
+time there.
+
+Give that path the same direct-mapped cache, keyed by (bus, ce, page)
+and holding stored pages exactly as blk_pread returns them. A program
+or an erase forgets the pages it touched, so a stale page can never be
+handed back. Sized by a byte budget rather than a slot count, because
+these parts do not agree on a page size.
+---
+ hw/arm/s5l8930_iop.c | 159 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 155 insertions(+), 4 deletions(-)
+
+diff --git a/hw/arm/s5l8930_iop.c b/hw/arm/s5l8930_iop.c
+index 0dc452a..11bb2f8 100644
+--- a/hw/arm/s5l8930_iop.c
++++ b/hw/arm/s5l8930_iop.c
+@@ -235,6 +235,27 @@ struct S5L8930IOPState {
+     uint32_t bytes_per_page[NAND_BUSES];
+     uint32_t bytes_per_spare[NAND_BUSES];
+     uint32_t pages_per_block[NAND_BUSES];
++    /*
++     * A direct-mapped read cache of whole stored pages, exactly as blk_pread returns them. Every emulated flash
++     * read here is a blocking blk_pread that parks the vCPU until it finishes, and iOS 4 and later read an
++     * enormous number of pages (data protection decrypts the system a page at a time), so the guest spends much
++     * of a boot stalled on storage while the host sits idle. nand-image.c has had this cache since the iOS port's
++     * patch 0015, but the A4 family does not go through nand-image.c at all -- the iPhone 4, the iPad and the
++     * iPod touch 4G read through this file instead, and so had no cache of any kind. A hit serves the page from
++     * RAM with no block-layer round trip. A program or an erase forgets the pages it touched, so a stale page can
++     * never be handed back: at worst a slot is dropped and read again.
++     *
++     * The size is a budget in bytes rather than a count of pages, because these parts do not agree on a page size:
++     * the geometry comes from each device's own metadata, and an A4-era part may have 4 KB or 8 KB pages, so a
++     * fixed slot count would be 35 MB on one device and 70 MB on another. The slot count is the largest power of
++     * two that fits the budget at this device's stride. IT_NAND_CACHE overrides it with an explicit slot count (a
++     * power of two, 0 to turn the cache off).
++     */
++    uint32_t nand_cache_slots;     /* 0 while uninitialised or disabled; else a power of two */
++    uint32_t nand_cache_stride;    /* the page stride the lines were sized for; 0 when there is no cache */
++    uint64_t *nand_cache_key;      /* (bus << 48 | ce << 40 | page) + 1 per slot, 0 = empty */
++    uint8_t *nand_cache_data;      /* nand_cache_slots * nand_cache_stride bytes */
++    uint64_t nand_cache_hits, nand_cache_misses;   /* for the periodic hit-rate line (diagnostics only) */
+ };
+ 
+ static inline uint32_t iop_ldl(hwaddr addr)
+@@ -332,6 +353,102 @@ static uint32_t nand_io_error(int result, int bus, uint32_t ce,
+     return FMI_STATUS_OK;
+ }
+ 
++/* How much RAM the read cache may hold, and the most slots it may use, whatever the page size. */
++#define NAND_CACHE_BUDGET_BYTES  (32u << 20)
++#define NAND_CACHE_MAX_SLOTS     16384u
++
++/* The key a slot holds for (bus, ce, page); never zero, so zero means an empty slot. */
++static inline uint64_t nand_cache_key(int bus, uint32_t ce, uint32_t page)
++{
++    return ((((uint64_t)(unsigned)bus << 48) | ((uint64_t)ce << 40) | page) + 1);
++}
++
++/* The slot a page maps to: a multiplicative hash, so power-of-two strides don't all land together. */
++static inline uint32_t nand_cache_slot(S5L8930IOPState *s, int bus, uint32_t ce, uint32_t page)
++{
++    uint64_t key = (((uint64_t)(unsigned)bus << 48) | ((uint64_t)ce << 40) | page);
++    return (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> 40) & (s->nand_cache_slots - 1);
++}
++
++static void nand_cache_drop(S5L8930IOPState *s)
++{
++    g_free(s->nand_cache_key);
++    g_free(s->nand_cache_data);
++    s->nand_cache_key = NULL;
++    s->nand_cache_data = NULL;
++    s->nand_cache_slots = 0;
++    s->nand_cache_stride = 0;
++}
++
++/* The most pages of this stride we are willing to hold: the largest power of two inside the budget. */
++static uint32_t nand_cache_budget_slots(uint32_t stride)
++{
++    uint32_t slots = 1;
++
++    if (stride == 0) {
++        return 0;
++    }
++    while (slots < NAND_CACHE_MAX_SLOTS &&
++           (uint64_t)slots * 2 * stride <= NAND_CACHE_BUDGET_BYTES) {
++        slots *= 2;
++    }
++    return slots;
++}
++
++/*
++ * Sizes the cache for this stride, on the first read and again if the geometry is ever reconfigured to a
++ * different page size. Off if IT_NAND_CACHE is 0 or not a power of two, or if the memory cannot be had -- in
++ * every one of those cases reads simply go to the block layer as they always did.
++ */
++static void nand_cache_init(S5L8930IOPState *s, uint32_t stride)
++{
++    const char *env = getenv("IT_NAND_CACHE");
++    uint32_t slots = env ? (uint32_t)strtoul(env, NULL, 0) : nand_cache_budget_slots(stride);
++
++    nand_cache_drop(s);
++    /* Remember the stride we were asked for even when the answer is "no cache", so a disabled or unaffordable
++     * cache is decided once rather than reconsidered -- getenv and all -- on every single page read. */
++    s->nand_cache_stride = stride;
++    if (stride == 0 || slots == 0 || (slots & (slots - 1)) != 0) {
++        return;
++    }
++    s->nand_cache_key = g_try_new0(uint64_t, slots);
++    s->nand_cache_data = g_try_malloc((size_t)slots * stride);
++    if (!s->nand_cache_key || !s->nand_cache_data) {
++        nand_cache_drop(s);
++        s->nand_cache_stride = stride;   /* decided: no cache at this stride */
++        return;
++    }
++    s->nand_cache_slots = slots;
++}
++
++/* A hit-rate line now and then, only with diagnostics on (the app's IT_VCPU_ACCT). */
++static void nand_cache_report(S5L8930IOPState *s)
++{
++    uint64_t total = s->nand_cache_hits + s->nand_cache_misses;
++
++    if ((total & 0x3FFFF) == 0 && getenv("IT_VCPU_ACCT")) {
++        fprintf(stderr, "[nand] iop read cache %llu%% of %llu reads (%llu hit, %llu miss)\n",
++                (unsigned long long)(total ? s->nand_cache_hits * 100 / total : 0),
++                (unsigned long long)total, (unsigned long long)s->nand_cache_hits,
++                (unsigned long long)s->nand_cache_misses);
++    }
++}
++
++/* Forget one page, so the next read of it goes to the block layer. */
++static void nand_cache_forget(S5L8930IOPState *s, int bus, uint32_t ce, uint32_t page)
++{
++    uint32_t slot;
++
++    if (!s->nand_cache_slots) {
++        return;
++    }
++    slot = nand_cache_slot(s, bus, ce, page);
++    if (s->nand_cache_key[slot] == nand_cache_key(bus, ce, page)) {
++        s->nand_cache_key[slot] = 0;
++    }
++}
++
+ /* data gets page + spare bytes, meta the leading FMI_META_BYTES of the spare. */
+ static uint32_t nand_read_page(S5L8930IOPState *s, int bus, uint32_t ce,
+                                uint32_t page, uint8_t *data, uint8_t *meta)
+@@ -354,11 +471,37 @@ static uint32_t nand_read_page(S5L8930IOPState *s, int bus, uint32_t ce,
+         return FMI_STATUS_BLANK;
+     }
+     len = s->page_stride;
++    if (s->nand_cache_stride != len) {
++        nand_cache_init(s, len);   /* first read, or the geometry changed under us */
++    }
+     p = g_malloc(len);
+-    result = nand_io_error(blk_pread(blk, (int64_t)page * len, len, p, 0),
+-                           bus, ce, "read");
+-    if (result != FMI_STATUS_OK) {
+-        return result;
++    {
++        uint32_t slot = 0;
++        uint64_t key = 0;
++        bool cached = false;
++
++        if (s->nand_cache_slots) {
++            slot = nand_cache_slot(s, bus, ce, page);
++            key = nand_cache_key(bus, ce, page);
++            cached = (s->nand_cache_key[slot] == key);
++        }
++        if (cached) {
++            memcpy(p, s->nand_cache_data + (size_t)slot * len, len);
++            s->nand_cache_hits++;
++            nand_cache_report(s);
++        } else {
++            result = nand_io_error(blk_pread(blk, (int64_t)page * len, len, p, 0),
++                                   bus, ce, "read");
++            if (result != FMI_STATUS_OK) {
++                return result;
++            }
++            if (s->nand_cache_slots) {
++                s->nand_cache_misses++;
++                nand_cache_report(s);
++                memcpy(s->nand_cache_data + (size_t)slot * len, p, len);
++                s->nand_cache_key[slot] = key;
++            }
++        }
+     }
+     if (s->nand_xor_ff) {
+         for (i = 0; i < len; i++) {
+@@ -475,6 +618,9 @@ static uint32_t nand_program_page(S5L8930IOPState *s, int bus, uint32_t ce,
+     }
+     result = nand_io_error(blk_pwrite(blk, (int64_t)page * s->page_stride,
+                                      s->page_stride, p, 0), bus, ce, "program");
++    /* Whatever was cached for this page is now what was there before the write. Forget it either way: a write
++     * that failed may still have reached the medium in part. */
++    nand_cache_forget(s, bus, ce, page);
+     if (result == FMI_STATUS_OK && s->overlay_dir) {
+         nand_set_dirty(s, bus, ce, page);
+     }
+@@ -508,6 +654,10 @@ static uint32_t nand_erase_block(S5L8930IOPState *s, int bus, uint32_t ce,
+     result = nand_io_error(blk_pwrite_zeroes(blk, (int64_t)first * s->page_stride,
+                               (int64_t)s->store_ppb * s->page_stride,
+                               BDRV_REQ_MAY_UNMAP), bus, ce, "erase");
++    /* Those pages read blank now. Forget them either way, for the same reason a failed program does. */
++    for (uint32_t i = 0; i < s->store_ppb; i++) {
++        nand_cache_forget(s, bus, ce, first + i);
++    }
+     if (result == FMI_STATUS_OK && s->overlay_dir) {
+         for (uint32_t i = 0; i < s->store_ppb; i++) {
+             nand_set_dirty(s, bus, ce, first + i);
+@@ -1783,6 +1933,7 @@ static void s5l8930_iop_class_init(ObjectClass *klass, const void *data)
+ static void s5l8930_iop_finalize(Object *obj)
+ {
+     S5L8930IOPState *s = S5L8930_IOP(obj);
++    nand_cache_drop(s);
+     if (s->vm_state_entry) {
+         qemu_del_vm_change_state_handler(s->vm_state_entry);
+     }
