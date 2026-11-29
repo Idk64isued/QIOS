@@ -3,6 +3,41 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 1
+
+The first developer preview. From here until 1.0, every push is a DP: fixes and additions gathered together, to be
+hammered on rather than shipped one at a time.
+
+**Added**
+- **Files on the device can come off the device.** Hold a file and choose Export: it is copied off and handed to the
+  share sheet, so it can be saved, sent, or just looked at. The device has always been able to hand files over — the
+  agent has read them all along — there was simply no way to ask.
+- **Your own files can go on.** The + button copies a file from this phone into the folder being shown.
+- **A filter for the folder being shown.** This folder only: the device lists one folder at a time, and walking the
+  whole filesystem to search it would take longer than anyone would wait.
+
+**Fixed**
+- **The file browser went dead until it was closed and opened again.** A folder is listed by running `ls` inside the
+  device, and that came back empty both when the folder really was empty and when the guest was too busy or too
+  freshly awake to answer in time. The two looked identical, so one slow answer left "Empty folder" on screen for
+  good. It now asks again before believing a folder is empty, says plainly when the device isn't answering, and
+  offers Try again instead of making you close the browser.
+- **Delete in the file browser never worked.** It was a swipe action, and swipe actions only do anything inside a
+  List — this is not one, so the button was never reachable no matter how you swiped. Delete and Export now both
+  live in the menu you get by holding a file.
+
+**Known, with the cause found and the fix still to come**
+- **iOS 7 refuses to install apps.** Not the installer: every helper the app puts into a device goes to
+  `/usr/local/bin`, and iOS 7 mounts that volume read-only, so each one fails with "Read-only file system". It takes
+  simulated location down with it, for the same reason. The fix is to fall back to a writable folder; it touches
+  several call sites, so it is coming on its own rather than rushed in beside this.
+- **iPhone OS 2 stops at "Connect to iTunes".** That screen is `BrickState`, which is separate from activation.
+  Every iPod touch ships bricked until iTunes clears it over USB. The 1G's recipe seeds the flag by hand because
+  the 1G has no USB; the 2G's does not, and waits for an iTunes that never comes. Export
+  `/var/root/Library/Lockdown/data_ark.plist` with the new Export and we will know for certain.
+- **iPhone OS 1 draws every icon as a white box.** Every draw in a captured frame is untextured and solid white, so
+  the icon textures are never bound. Parked deliberately: iPhone OS 1 is a curiosity rather than somewhere to live.
+
 ## Update 98 — The iPad Stands Up
 
 App-side only. No emulator changes, so nothing about the games moves.

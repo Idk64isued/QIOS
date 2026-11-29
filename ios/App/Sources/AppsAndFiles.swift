@@ -168,20 +168,38 @@ final class FilesModel: ObservableObject {
     @Published var entries: [GuestAgent.GuestFile] = []
     @Published var loading = false
     @Published var error: String?
+    /// Narrows the list to names containing this. Cleared when the folder changes.
+    @Published var filter = ""
 
     let agent: GuestAgent
 
     init(agent: GuestAgent) { self.agent = agent }
 
     func load(_ path: String) {
+        if path != self.path { filter = "" }
         self.path = path
         loading = true
         error = nil
         Task {
-            let list = await agent.listDirectory(path)
+            // A folder is listed by running `ls` inside the device, and that comes back empty both when the folder
+            // really is empty and when the guest was too busy or too freshly awake to answer in time. The two used
+            // to look identical, so one slow answer left the browser showing "Empty folder" until it was closed and
+            // opened again. Ask a few times before believing it.
+            var list = await agent.listDirectory(path)
+            var attempt = 0
+            while list.isEmpty && attempt < 3 && agent.hasShell {
+                attempt += 1
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard self.path == path else { return }   // moved on while waiting
+                list = await agent.listDirectory(path)
+            }
+            guard self.path == path else { return }
             entries = list
+            let live = agent.status == .alive
             if !agent.hasShell {
                 error = "The guest doesn\u{2019}t have shell tools. Jailbreak it to browse its filesystem."
+            } else if list.isEmpty && !live {
+                error = "The device isn\u{2019}t answering. Wake it, give it a moment, then try again."
             } else if list.isEmpty {
                 error = "Empty folder, or the agent couldn\u{2019}t read it."
             }
@@ -207,11 +225,46 @@ final class FilesModel: ObservableObject {
         if !entry.isDirectory { _ = await agent.unlink(path: target) }
         load(path)
     }
+
+    /// What the list shows: everything, or the names that match what was typed. The filter is over this folder
+    /// only -- the agent lists one folder at a time, and walking the whole device to search it would take longer
+    /// than anyone would wait on hardware this slow.
+    var shown: [GuestAgent.GuestFile] {
+        let wanted = filter.trimmingCharacters(in: .whitespaces)
+        return wanted.isEmpty ? entries : entries.filter { $0.name.localizedCaseInsensitiveContains(wanted) }
+    }
+
+    /// A copy of one of the device's files in this phone's temporary folder, ready for the share sheet: the way
+    /// to get a file off the device and look at it, or send it on.
+    func export(_ entry: GuestAgent.GuestFile) async -> URL? {
+        let target = (path as NSString).appendingPathComponent(entry.name)
+        guard let data = await agent.getFile(target) else { return nil }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent(entry.name)
+        do {
+            try data.write(to: out, options: .atomic)
+            return out
+        } catch {
+            return nil
+        }
+    }
+
+    /// Put a file from this phone into the folder being shown. Returns what went wrong, or nil.
+    func add(_ local: URL) async -> String? {
+        let target = (path as NSString).appendingPathComponent(local.lastPathComponent)
+        let ok = await agent.putFile(localURL: local, guestPath: target, mode: "0644")
+        load(path)
+        return ok ? nil : "Couldn\u{2019}t write \(local.lastPathComponent) into \(path)."
+    }
 }
 
 struct FilesBrowserView: View {
     @StateObject private var model: FilesModel
     let onDismiss: () -> Void
+    /// A file copied off the device, waiting for the share sheet.
+    @State private var shareItem: ShareItem?
+    @State private var importing = false
+    /// What is happening right now, while it happens: copying a file either way takes a moment on this hardware.
+    @State private var busy: String?
 
     init(agent: GuestAgent, onDismiss: @escaping () -> Void) {
         _model = StateObject(wrappedValue: FilesModel(agent: agent))
@@ -224,6 +277,14 @@ struct FilesBrowserView: View {
                 LTBackground()
                 VStack(spacing: 0) {
                     pathBar
+                    searchBar
+                    if let busy {
+                        Text(busy)
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.secondaryText)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16).padding(.bottom, 6)
+                    }
                     content
                 }
             }
@@ -234,13 +295,29 @@ struct FilesBrowserView: View {
                     Button("Done") { onDismiss() }.foregroundStyle(Theme.accent)
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button { model.load(model.path) } label: { Image(systemName: "arrow.clockwise") }
-                        .foregroundStyle(Theme.accent)
+                    HStack(spacing: 14) {
+                        Button { importing = true } label: { Image(systemName: "plus") }
+                        Button { model.load(model.path) } label: { Image(systemName: "arrow.clockwise") }
+                    }
+                    .foregroundStyle(Theme.accent)
                 }
             }
         }
         .navigationViewStyle(.stack)
         .onAppear { model.load("/") }
+        .sheet(item: $shareItem) { item in ActivityView(items: [item.url]) }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let picked = urls.first else { return }
+            Task {
+                // A file handed over by the picker lives outside this app until it is opened for reading.
+                let scoped = picked.startAccessingSecurityScopedResource()
+                defer { if scoped { picked.stopAccessingSecurityScopedResource() } }
+                busy = "Copying \(picked.lastPathComponent) onto the device\u{2026}"
+                let failure = await model.add(picked)
+                busy = nil
+                if let failure { model.error = failure }
+            }
+        }
     }
 
     private var pathBar: some View {
@@ -267,17 +344,57 @@ struct FilesBrowserView: View {
             Spacer()
         } else if model.entries.isEmpty {
             Spacer()
-            Text(model.error ?? "Empty.").font(.system(size: 13, design: .rounded))
-                .foregroundStyle(Theme.secondaryText).multilineTextAlignment(.center).padding(.horizontal, 24)
+            VStack(spacing: 14) {
+                Text(model.error ?? "Empty.").font(.system(size: 13, design: .rounded))
+                    .foregroundStyle(Theme.secondaryText).multilineTextAlignment(.center).padding(.horizontal, 24)
+                // Without this the only way out of a folder that answered badly was to close the browser and open
+                // it again, which is how it was found.
+                Button { model.load(model.path) } label: {
+                    Label("Try again", systemImage: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .background(Theme.ink.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
             Spacer()
         } else {
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    ForEach(model.entries) { entry in entryRow(entry) }
+                    if model.shown.isEmpty {
+                        Text("Nothing here matches \u{201C}\(model.filter)\u{201D}.")
+                            .font(.system(size: 13, design: .rounded))
+                            .foregroundStyle(Theme.secondaryText)
+                            .padding(.top, 24)
+                    }
+                    ForEach(model.shown) { entry in entryRow(entry) }
                 }
                 .padding(.horizontal, 16).padding(.bottom, 20)
             }
         }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").font(.system(size: 12))
+                .foregroundStyle(Theme.tertiaryText)
+            TextField("Filter this folder", text: $model.filter)
+                .font(.system(size: 13, design: .rounded))
+                .foregroundStyle(Theme.primaryText)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if !model.filter.isEmpty {
+                Button { model.filter = "" } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 13))
+                        .foregroundStyle(Theme.tertiaryText)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Theme.ink.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 16).padding(.bottom, 8)
     }
 
     private func entryRow(_ entry: GuestAgent.GuestFile) -> some View {
@@ -303,7 +420,23 @@ struct FilesBrowserView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+        // A context menu, not swipeActions: those only work inside a List, and this is a LazyVStack, so the
+        // delete that used to live there could never be reached.
+        .contextMenu {
+            if !entry.isDirectory {
+                Button {
+                    Task {
+                        busy = "Copying \(entry.name) off the device\u{2026}"
+                        let copied = await model.export(entry)
+                        busy = nil
+                        if let copied {
+                            shareItem = ShareItem(url: copied)
+                        } else {
+                            model.error = "Couldn\u{2019}t read \(entry.name) off the device."
+                        }
+                    }
+                } label: { Label("Export\u{2026}", systemImage: "square.and.arrow.up") }
+            }
             Button(role: .destructive) {
                 Task { await model.delete(entry) }
             } label: { Label("Delete", systemImage: "trash") }
