@@ -12,7 +12,7 @@ func single(_ args: SingleCheck) -> Never {
     let work = workDirectory(args.inputs, "single")
     let tools = Tools.resolve(args.inputs, work: work)
     let d = base.driverBoard
-    // The shared rule: 1.x has no installation_proxy, and iOS 10+ installs aren't supported yet.
+    // The shared rule: 1.x has no installation_proxy.
     let install = !args.noInstall && FirmwareCatalog.Entry.managesApps(major: base.major)
     // iOS 10 runs no armv6 code: the harness app's armv7 build there
     let ipa =
@@ -24,7 +24,7 @@ func single(_ args: SingleCheck) -> Never {
     let before = SessionJudge.tree(base.url)
     // The driver's state is the work directory (LTM_STATE_DIR), so the device is under its Devices/.
     var managed: DeviceInstance?
-    if args.managed || !args.expectAdmission.isEmpty {
+    if args.managed || !args.expectAdmission.isEmpty || !args.package.isEmpty {
         do {
             let catalog = try FirmwareCatalog.load(
                 from: repository.appendingPathComponent("LightTouchMac/Resources/firmware-catalog.json")
@@ -32,6 +32,7 @@ func single(_ args: SingleCheck) -> Never {
             managed = try ManagedDevice.make(base: base.url, state: work, catalog: catalog)
         } catch { die("can't make a device for \(base.url.path): \(error)") }
         print("managed: \(managed!.paths(state: work, logs: work).directory.path)")
+        if args.jailbreak { jailbreakStopped(managed!, base: base, tools: tools, work: work) }  // Jailbreak1x.swift
         for step in args.expectAdmission where ManagedDevice.done(step, managed!, state: work) {
             if work == disposableWork { try? DeviceStateStorage.removeTree(work) }
             die("\(base.url.path) doesn't need admission step \(step.rawValue)")
@@ -43,9 +44,12 @@ func single(_ args: SingleCheck) -> Never {
         "launch": args.launch, "reboot": args.reboot, "install": install,
         "httpget": httpget(args.inputs, major: base.major).path
     ]
-    let homeReference = repository.appendingPathComponent("tests/sessions/matrix-refs/\(base.entryID)-home.png")
+    // A jailbroken Home has its own reference where one is recorded (ROW+jailbreak, as listings name the row).
+    let referenceID = jailbrokenReference(base.entryID, args.jailbreak) ?? base.entryID  // Jailbreak1x.swift
+    let homeReference = repository.appendingPathComponent("tests/sessions/matrix-refs/\(referenceID)-home.png")
     if FileManager.default.fileExists(atPath: homeReference.path) { single["homeReference"] = homeReference.path }
     if args.hostPowerGesture { single["hostPowerGesture"] = true }
+    if args.replug { single["replug"] = true }
     if let zone = args.secondZone { single["secondZone"] = zone }
     if let region = args.region { single["region"] = region }
     if let file = args.readFile { single["readFile"] = file }
@@ -62,7 +66,16 @@ func single(_ args: SingleCheck) -> Never {
         single["mediaTools"] =
             (args.mediaTools ?? checkout("qemu-ios").appendingPathComponent("contrib/it-media")).path
     }
+    if let hash = args.mediaHash { single["mediaHash"] = hash }
     if let managed { single["managed"] = managed.paths(state: work, logs: work).directory.path }
+    var packageApps: [String] = []
+    if let managed, !args.package.isEmpty {  // Packages1x.swift
+        let device = managed.paths(state: work, logs: work).directory
+        let paths = installPackages1x(
+            args.package, uninstall: args.uninstallPackages, device: device, tools: tools, work: work)
+        single[args.uninstallPackages ? "packages1xGone" : "packages1x"] = paths
+        packageApps = paths.filter { $0.hasSuffix(".app") }
+    }
     if args.skipSetup { single["skipSetup"] = true }
     if args.jailbreak { single["jailbreak"] = true }
     if args.network { single["network"] = true }
@@ -168,13 +181,23 @@ func single(_ args: SingleCheck) -> Never {
         usb.string("productType") == base.productType,
         "\(d): lockdown over its usbmuxd: \(usb.string("productType") ?? "none")"
     )
+    // Packages installed (and kept) change Home by design, their icons and a theme's wallpaper: no frame reference
+    // holds it, so their labels on Home are checked instead (Packages1x.swift).
+    let packagesOnHome = !args.package.isEmpty && !args.uninstallPackages
     let home = SessionJudge.home(
         lock: base.lock,
         events: events,
-        entryID: base.entryID,
-        references: repository.appendingPathComponent("tests/sessions/matrix-refs")
+        entryID: referenceID,
+        references: repository.appendingPathComponent("tests/sessions/matrix-refs"),
+        judgesFrames: !packagesOnHome
     )
-    r.check(home.ok == true, "\(d): usable Home screen: \(home.detail)")
+    if packagesOnHome {
+        r.note("\(d): Home's frame reference skipped: the installed packages change Home")
+        r.check(home.ok != false, "\(d): usable Home screen: \(home.detail)")
+        packageLabels1x(r, events, d, apps: packageApps)
+    } else {
+        r.check(home.ok == true, "\(d): usable Home screen: \(home.detail)")
+    }
     let top = SessionJudge.backlightTop(board: base.board, base: base.url, productVersion: base.version)
     for h in events.find("home", ["device": d]) {
         let level = h.int("backlight") ?? -1
@@ -233,6 +256,7 @@ func single(_ args: SingleCheck) -> Never {
         )
     }
     r.check(afc.count >= 4, "\(d): AFC checks ran (\(afc.count))")
+    if args.replug { judgeReplug(r, events, device: d) }
     if install {
         let inst = events.one("installed", ["device": d])
         r.check(
@@ -336,6 +360,10 @@ func single(_ args: SingleCheck) -> Never {
                 + (afc2.bool("roundTrip") ? ", a file round trip in /private/var/root" : "")
                 + (afc2.string("error").map { ": \($0)" } ?? "")
         )
+    }
+    if args.jailbreak, base.major == 1 { jailbreak1x(r, events, d) }  // Jailbreak1x.swift
+    if !args.package.isEmpty { packages1x(r, events, d) }  // Packages1x.swift
+    if args.jailbreak, base.major >= 2 {  // Cydia and Substrate
         let cydia = events.one("cydia", ["device": d])
         r.check(
             cydia.bool("onHome"),
@@ -491,7 +519,11 @@ func single(_ args: SingleCheck) -> Never {
         )
     }
     judgeSystemSound(r, d, events: events, board: base.board)
-    if !args.media.isEmpty { judgeMedia(r, d, events: events, reboot: args.reboot, major: base.major) }
+    if !args.media.isEmpty, base.major <= 2 {
+        judgeFirstGenMedia(r, d, events: events, wrongHash: args.mediaHash == "wrong")
+    } else if !args.media.isEmpty {
+        judgeMedia(r, d, events: events, reboot: args.reboot, major: base.major)
+    }
     if let file = args.readFile {
         let reads = events.find("fileRead", ["device": d])
         r.check(!reads.isEmpty && reads.allSatisfy { $0.bool("found") }, "\(d): the guest agent reads back \(file)")

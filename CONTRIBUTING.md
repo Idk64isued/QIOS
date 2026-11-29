@@ -71,11 +71,15 @@ against its headers (`build/vendor/include`); nothing in the build reads Homebre
 
 The device helper runs under the App Sandbox, in Debug and Release (`LTM_HELPER_SANDBOX = YES`, `Shared.xcconfig`):
 whoever spawns it (the app, `firmwarekit`, the harness) reads the helper's signature and grants it its device's files
-(HostRuntime `HelperSandbox`, `SandboxExtension`; a Debug helper also gets the emulator's folders, read-only). To debug
-without it, set `LTM_HELPER_SANDBOX = NO` in `Local.xcconfig`, or pass `LTM_HELPER_SANDBOX=NO` to `xcodebuild`,
-`sessions` or `scripts/ship`. The sockets the helper reaches are in its app group's container, which the app is
-entitled to; `firmwarekit` or the harness run from a Terminal without Full Disk Access makes macOS ask once to let
-the Terminal reach that container.
+(HostRuntime `HelperSandbox`, `SandboxExtension`; a Debug helper also gets the emulator's folders, read-only). So do
+the services helper (`LightTouchServices`: the worker, its lockdown children) and usbmuxd, which runs in the services
+helper's sandbox (its `usbmuxd` operation takes its grants, then becomes the daemon): the spawner grants usbmuxd its
+device's `usbmuxd-conf`, and the worker, per request, the file it uploads or installs and the private folder a download
+is written into (HostRuntime `ServicesSandbox`). To debug without either sandbox, set `LTM_HELPER_SANDBOX = NO` in
+`Local.xcconfig`, or pass `LTM_HELPER_SANDBOX=NO` to `xcodebuild`, `sessions` or `scripts/ship`. The sockets the
+helpers reach are in their app groups' containers (the services' is its own, which no device helper is in), which the
+app is entitled to; `firmwarekit` or the harness run from a Terminal without Full Disk Access makes macOS ask once to
+let the Terminal reach them.
 
 Debug-only knobs (compiled out of Release, which runs only what its bundle holds; the Release plan's
 `noBinaryNamesADebugOverride` fails on any of these names in a shipped binary, `ReleaseApp.debugOverrides`):
@@ -90,12 +94,12 @@ device), `FIRMWAREKIT_IBOOT_PATCHER`/`IBOOT32PATCHER` (another iBoot32Patcher; D
 
 A release is an Xcode archive made by `scripts/ship`; nothing edits the bundle after Xcode.
 
-1. **`scripts/vendor`**, once per pin change (`build-support/sources.json`, `dependencies.json`, the patches or the
-   recipes in `build-support/recipes`). It builds what Xcode can't, from the pins, into `~/Developer/ltm-vendor.noindex/<pin-hash>/`
+1. **`scripts/vendor`**, once per pin change (`build-support/sources.json`, `dependencies.json`, the patches, the
+   recipes in `build-support/recipes` or `build-support/jailbreak`, the 1.x jailbreak's Installer.app). It builds what Xcode can't, from the pins, into `~/Developer/ltm-vendor.noindex/<pin-hash>/`
    (`.noindex` keeps Spotlight out; `LTM_VENDOR_ROOT` moves it; only `scripts/clean` deletes one): the native dependencies, usbmuxd and QEMU for arm64 and
    x86_64, merged universal with final install names
    (`Frameworks/`, `MacOS/`), the guest tools and the developer SSH payload packed into
-   `Resources/Guest/guest.aar`, the SecureROMs (`Resources/Device/`), the licenses and `build-inputs.json`; with
+   `Resources/Guest/guest.aar` (with `build-support/jailbreak`), the SecureROMs (`Resources/Device/`), the licenses and `build-inputs.json`; with
    `--release` (which `scripts/ship` passes) also the built-in iPod (`Resources/Device/n72ap-7E18.itbase`, which only
    an archive copies). A rerun with nothing changed builds nothing; with `--release`, one after a FirmwareKit or
    helper change only prepares the built-in iPod again. Every run writes HostRuntime's `MachineOptions.swift` (each
@@ -120,9 +124,11 @@ A release is an Xcode archive made by `scripts/ship`; nothing edits the bundle a
    bring in the vendor directory (Code Sign On Copy signs its binaries with the app's identity and the hardened
    runtime); `LightTouchDevice` carries `Configuration/LightTouchDevice-Sandbox.entitlements` (the App Sandbox,
    allow-jit, network client and server, the app group; library validation on; a Debug build uses
-   `LightTouchDevice-Sandbox-Debug.entitlements`, which also disables library validation for a development dylib) and
-   the app `LightTouchMac-Sandbox.entitlements` (the app group, location); with `LTM_HELPER_SANDBOX=NO`, the helper's
-   are `LightTouchDevice.entitlements` (`-Debug`) and the app's only location. Nothing edits the bundle after Xcode.
+   `LightTouchDevice-Sandbox-Debug.entitlements`, which also disables library validation for a development dylib),
+   the app `LightTouchMac-Sandbox.entitlements` (both helpers' app groups, location) and `LightTouchServices`
+   `LightTouchServices-Sandbox.entitlements` (the App Sandbox and the services' app group; usbmuxd has none of its own
+   and runs in its sandbox); with `LTM_HELPER_SANDBOX=NO`, the helper's are `LightTouchDevice.entitlements` (`-Debug`),
+   the services helper's none and the app's only location. Nothing edits the bundle after Xcode.
 
    It exports for Developer ID (`Configuration/ExportOptions.plist`), notarizes a zip of the app (`notarytool submit
    --wait`; on Invalid it prints the log), staples and validates the ticket, and writes `LightTouchMac-universal.zip`
@@ -144,10 +150,12 @@ A release is an Xcode archive made by `scripts/ship`; nothing edits the bundle a
    appcast's item for the build must carry the notes as its `<description>` and an `edSignature` of the CDN's DMG
    valid for the app's `SUPublicEDKey` (`scripts/ltm-build release`). Last, `gh release create
    v<version>-<YYYY.MM.DD>[b|c|…]` with the zip and SHA256SUMS, a line in `releases.log`, and only the newest two
-   archives and exports kept. Its work and log go in `~/Developer/ltm-int-rel` (`LTM_RELEASE_DIR`); it ends `PASS
-   released build N (tag) <log>`. `--dry-run` runs through the release's checks without notarizing, stapling or
-   uploading and prints what Amore, GitHub and the record would get; `LTM_RELEASE_SKIP_PREPARE=1` also skips the
-   prepare matrix, in a dry run only. The header of `scripts/ship` lists its settings. (`scripts/release ARCHIVE
+   archives and exports kept. Its work and log go in `~/Developer/ltm-int-rel` (`LTM_RELEASE_DIR`), one
+   `ship-<commit>-<time>` directory a run; past the newest three, a run that ends, passed or failed, strips them to
+   their logs and JSON (the DerivedData, result bundles, zips and DMGs are 2 to 3 GB a run; a dry run only names
+   them). It ends `PASS released build N (tag) <log>`. `--dry-run` runs through the release's checks without
+   notarizing, stapling or uploading and prints what Amore, GitHub and the record would get;
+   `LTM_RELEASE_SKIP_PREPARE=1` also skips the prepare matrix, in a dry run only. The header of `scripts/ship` lists its settings. (`scripts/release ARCHIVE
    --notes notes.md` still runs `scripts/ship --archive` for now; it is deprecated and goes after the next real
    release.)
 
@@ -194,8 +202,9 @@ swift run --package-path tests/sessions sessions affected main [--run] [--bases 
 # in tests/sessions/listings (paths, owners, modes, flags, sizes, content hashes, link targets); --record rewrites them
 # and prints every change, and the commit that re-records says why each changed path changed
 swift run --package-path tests/sessions sessions listings [ROW …] [--record]
-# snapshot resume (an n72ap base): Home saved after a cold boot, booted again from it; not yet a way to skip boots,
-# since a resumed guest's screen stops following it (a tap opens Settings, the screen keeps the Home screen it saved)
+# snapshot resume (an n72ap base): Home saved after a cold boot, booted again from it, and a tap that opens Settings
+# shown on the screen (since snapshot version 7, qemu-ios e501163a03, keeps each GL surface's page list); a check of
+# resume, which no other check uses yet in place of a cold boot
 swift run --package-path tests/sessions sessions resume N72_BASE
 # as a device the user already has, through the app's boot admission; an old device must take its admission steps
 # (the old devices in ~/Developer/qemu-ios-files/old-devices: tests/sessions/Sources/sessions/Managed.swift)
@@ -356,7 +365,7 @@ one fits. `tests/fixtures/machines.json` is the listing the tests use without an
 | `scripts/` | `clean`, `format` (with `hooks/pre-commit`), `host-ready`, `vendor` and `vendor-check`, `ltm-build` (Packages/BuildTools: vendor, machine-options, release, check-macho, merge-native, sources), `ship` (and the deprecated `release`, which runs it) |
 | `tests/` | `offline/` and `sessions/` (Swift packages), `activation/` (C harnesses), `fixtures/` |
 | `build-support/` | `sources.json` and `dependencies.json` (the pins), `recipes/` (the native builds `scripts/vendor` runs: `build-package-native.sh`, `build-static-deps.sh`, `build-iboot32patcher.sh`, `build-angle.sh`), build patches and checks |
-| `Configuration/` | `Shared.xcconfig` (with the gitignored, optional `Local.xcconfig`), the targets' `App`, `Device`, `Services` and `Tool.xcconfig`, the helper's `LightTouchDevice-Sandbox.entitlements` (Release) and `-Sandbox-Debug`, the app's `LightTouchMac-Sandbox.entitlements`, and the unsandboxed `LightTouchDevice.entitlements` and `-Debug` (`LTM_HELPER_SANDBOX = NO`) |
+| `Configuration/` | `Shared.xcconfig` (with the gitignored, optional `Local.xcconfig`), the targets' `App`, `Device`, `Services` and `Tool.xcconfig`, the helper's `LightTouchDevice-Sandbox.entitlements` (Release) and `-Sandbox-Debug`, the services helper's `LightTouchServices-Sandbox.entitlements`, the app's `LightTouchMac-Sandbox.entitlements`, and the unsandboxed `LightTouchDevice.entitlements` and `-Debug` (`LTM_HELPER_SANDBOX = NO`) |
 | `Models/` | The 3D device models and their lighting (`Resources/Models/` in the app) |
 | `LightTouchServices/` | The services helper: `Engine/` (libimobiledevice: installation_proxy, AFC, springboardservices, notification_proxy and lockdown on one `run` kernel, the serial gate and deadlines), and the lockdown writes (`Lockdown/`) it runs as child processes |
 | `tools/activation/` | Sam's activation tool (its `build/` output is ignored) |

@@ -92,6 +92,9 @@ public enum SystemEdits {
         public static let msmQuiet: (name: String, path: String, mode: mode_t) = (
             "it_msmquiet.dylib", "usr/local/lib/it_msmquiet.dylib", 0o755
         )
+        public static let typeIn: (name: String, path: String, mode: mode_t) = (
+            "it_typein-armv7.dylib", "usr/lib/it_typein.dylib", 0o755
+        )
         public static let seal = ("it_seal", "usr/local/bin/it_seal", mode_t(0o755))
         public static let glTest = ("it_gltest", "usr/local/bin/it_gltest", mode_t(0o755))
         /// launchd job file names baked into System/Library/LaunchDaemons (mode 0644). The helpers' own jobs
@@ -275,6 +278,17 @@ public enum SystemEdits {
             let quietJobs = zip(candidates, quietFits).filter(\.1).map(\.0)
             let quiet = !quietJobs.isEmpty
             if !quiet { tools.removeAll { $0.name == msm.name } }
+            let typeIn = Helpers.typeIn
+            let typeInURL = helpers.appendingPathComponent(pick(typeIn.name))
+            let hasTypeIn = o.guestTools && fm.fileExists(atPath: typeInURL.path) && v.exists(springBoardJob)
+            if hasTypeIn {
+                let springBoard = try stockProgram(v, springBoardJob, label: "com.apple.SpringBoard")
+                try fit.check(
+                    FitCheck.loads(pick(typeIn.name), Data(contentsOf: typeInURL), on: fw, host: springBoard),
+                    required: true
+                )
+                tools.append(typeIn)
+            }
             if o.guestTools {
                 for f in FitCheck.prefs(fw, FitCheck.itPrefs) {
                     try fit.check(f, required: false, outcome: "kept: it_prefs skips the key at boot")
@@ -282,7 +296,7 @@ public enum SystemEdits {
             } else {
                 fit.notInstalled("guest helpers", "guest_tools off")
             }
-            for t in tools where t.name != msm.name {
+            for t in tools where t.name != msm.name && t.name != typeIn.name {
                 try fit.check(
                     FitCheck.loads(pick(t.name), Data(contentsOf: try helper(pick(t.name))), on: fw),  // host file
                     required: true
@@ -328,14 +342,12 @@ public enum SystemEdits {
                 outcome: "kept: a switch nothing reads is inert"
             )
             try configureGraphicsJob(v, accelerated: o.caOGL)
-            if o.jailbreak {
-                guard let bootstrap = o.cydia else { throw FirmwareError(.internal, "jailbreak: no Cydia bootstrap") }
-                let jb = try installJailbreak(v, bootstrap: bootstrap, typeinBySubstrate: false)
-                log(jb.afc2)
-                log(jb.cydia)
-                rootOwned += jb.root
-                mobileOwned += jb.mobile
-                rootModes += jb.modes
+            if hasTypeIn {
+                try editSpringBoardJob(v) { env, _ in
+                    let old = (env["DYLD_INSERT_LIBRARIES"] as? String ?? "").split(separator: ":").map(String.init)
+                    let libs = old.filter { $0 != "/" + typeIn.path } + ["/" + typeIn.path]
+                    env["DYLD_INSERT_LIBRARIES"] = libs.joined(separator: ":")
+                }
             }
             if o.appsync {
                 _ = try installAppSync(
@@ -351,6 +363,15 @@ public enum SystemEdits {
             for t in tools {
                 try v.makeDirectory((t.path as NSString).deletingLastPathComponent)
                 try v.put(contentsOf: try helper(pick(t.name)), at: t.path, mode: UInt16(t.mode))  // host file
+            }
+            if o.jailbreak {
+                guard let bootstrap = o.cydia else { throw FirmwareError(.internal, "jailbreak: no Cydia bootstrap") }
+                let jb = try installJailbreak(v, bootstrap: bootstrap, typeinBySubstrate: hasTypeIn)
+                log(jb.afc2)
+                log(jb.cydia)
+                rootOwned += jb.root
+                mobileOwned += jb.mobile
+                rootModes += jb.modes
             }
             for j in jobs { try v.put(contentsOf: try helper(j), at: daemons + "/" + j, mode: 0o644) }  // host file
             for (job, label) in quietJobs {
@@ -385,8 +406,12 @@ public enum SystemEdits {
                 }
             }
             rootOwned.append(lockdownd)
-            // what this bake left out on purpose: AppSync when off, it_msmquiet where it does not fit
-            let omitted = Set((o.appsync ? [] : ["/" + appsyncPath]) + (quiet ? [] : ["/" + msm.path]))
+            // what this bake left out on purpose: AppSync when off, it_msmquiet / it_typein where they do not fit
+            let omitted = Set(
+                (o.appsync ? [] : ["/" + appsyncPath])
+                    + (quiet ? [] : ["/" + msm.path])
+                    + (hasTypeIn ? [] : ["/" + typeIn.path])
+            )
             if o.guestTools {
                 let (seeded, record) = try seedGuestPackage(
                     v,
@@ -490,10 +515,25 @@ public enum SystemEdits {
         log(line)
         try v.makeDirectory((appsyncPath as NSString).deletingLastPathComponent)
         try v.put(contentsOf: helper, at: appsyncPath, mode: 0o644)  // host file
-        let job = ["com.apple.mobile.installd.plist", "com.apple.installd.plist"].map { daemons + "/" + $0 }
-            .first { v.exists($0) }
+        let job = installdJobs.first { v.exists($0) }
         if let job {
-            try rewritePlist(v, job) { dyldInsert($0, "/" + appsyncPath) }
+            let major = majorVersion(v)
+            func edit(_ path: String, _ change: (Data) throws -> Data) throws {
+                let before = try v.contents(at: path)
+                let after = try change(before)
+                if after != before { try v.put(after, at: path, mode: 0o755) }
+            }
+            if major >= 10 {
+                // The environment reaches neither dyld nor, there, amfid, which the kernel asks about every app.
+                for path in [installd, amfid] {
+                    try edit(path) { try SideloadTools.installationServiceLinking($0, library: "/" + appsyncPath) }
+                }
+            } else {
+                try rewritePlist(v, job) { dyldInsert($0, "/" + appsyncPath) }
+                // iOS 8+ release installd: dyld ignores DYLD_INSERT_LIBRARIES while its empty __RESTRICT marker is
+                // there.
+                if major >= 8 { try edit(installd, SideloadTools.installationServiceAllowingHelper) }
+            }
             return (line, (job as NSString).lastPathComponent)
         }
         // 2.x installs in the Lockdown-launched mobile_installation_proxy, before installd existed.
@@ -515,6 +555,8 @@ public enum SystemEdits {
     }
 
     static let lockdownServices = "System/Library/Lockdown/Services.plist"
+    static let installd = "usr/libexec/installd", amfid = "usr/libexec/amfid"
+    static let installdJobs = ["com.apple.mobile.installd.plist", "com.apple.installd.plist"].map { daemons + "/" + $0 }
     static let afcd = "usr/libexec/afcd", afc2d = "usr/libexec/afc2d", afc2Job = daemons + "/com.apple.afc2.plist"
     /// afc2, as the jailbreaks of the time added it: a com.apple.afc2 lockdown service serving "/" as root, so the Mac
     /// can browse the whole file system over USB. Through 7.0 it is the stock afcd under old-style lockdown at "/".

@@ -1,5 +1,6 @@
---- a/Packages/FirmwareKit/Package.swift	2026-11-12 20:26:15.565680206 -0700
-+++ b/Packages/FirmwareKit/Package.swift	2026-11-12 20:37:25.102282278 -0700
+diff -ru a/Packages/FirmwareKit/Package.swift b/Packages/FirmwareKit/Package.swift
+--- a/Packages/FirmwareKit/Package.swift	2026-11-28 19:53:18.919010659 -0700
++++ b/Packages/FirmwareKit/Package.swift	2026-11-28 19:53:19.351522774 -0700
 @@ -14,7 +14,7 @@
  
  let package = Package(
@@ -17,8 +18,8 @@
          .package(url: "https://github.com/swiftlang/swift-subprocess.git", exact: "1.0.2"),
          .package(url: "https://github.com/mtgto/Unrar.swift.git", exact: "0.5.4"),
          .package(url: "https://github.com/apple/swift-argument-parser.git", exact: "1.8.2"),
-@@ -46,7 +47,8 @@
-                 "CActivation", "FirmwareSchema",
+@@ -47,7 +48,8 @@
+                 "CActivation", "CSQLiteDefense", "FirmwareSchema",
                  .product(name: "HostRuntime", package: "HostRuntime"),
                  .product(name: "ZIPFoundation", package: "ZIPFoundation"),
 -                .product(name: "Subprocess", package: "swift-subprocess"),
@@ -27,8 +28,9 @@
                  .product(name: "Unrar", package: "Unrar.swift"),
                  .product(name: "BinaryParsing", package: "swift-binary-parsing"),
                  .product(name: "Crypto", package: "swift-crypto"),
---- a/Packages/FirmwareKit/Sources/FirmwareKit/DiskImage/DiskImage.swift	2026-11-12 20:26:15.566325054 -0700
-+++ b/Packages/FirmwareKit/Sources/FirmwareKit/DiskImage/DiskImage.swift	2026-11-12 20:37:45.432446416 -0700
+diff -ru a/Packages/FirmwareKit/Sources/FirmwareKit/DiskImage/DiskImage.swift b/Packages/FirmwareKit/Sources/FirmwareKit/DiskImage/DiskImage.swift
+--- a/Packages/FirmwareKit/Sources/FirmwareKit/DiskImage/DiskImage.swift	2026-11-28 19:53:19.004125854 -0700
++++ b/Packages/FirmwareKit/Sources/FirmwareKit/DiskImage/DiskImage.swift	2026-11-28 19:53:51.896407368 -0700
 @@ -16,8 +16,12 @@
  // FIRMWAREKIT_DISK_IMAGE=hdiutil|diskutil overrides the choice (tests, and a host where one misbehaves).
  
@@ -62,9 +64,10 @@
 +    }
 +    #endif
  }
---- a/Packages/FirmwareKit/Sources/FirmwareKit/Recipe/Preparer.swift	2026-11-12 20:26:15.569827175 -0700
-+++ b/Packages/FirmwareKit/Sources/FirmwareKit/Recipe/Preparer.swift	2026-11-12 20:38:50.091621476 -0700
-@@ -246,6 +246,7 @@
+diff -ru a/Packages/FirmwareKit/Sources/FirmwareKit/Recipe/Preparer.swift b/Packages/FirmwareKit/Sources/FirmwareKit/Recipe/Preparer.swift
+--- a/Packages/FirmwareKit/Sources/FirmwareKit/Recipe/Preparer.swift	2026-11-28 19:53:19.199932244 -0700
++++ b/Packages/FirmwareKit/Sources/FirmwareKit/Recipe/Preparer.swift	2026-11-28 19:53:51.897304143 -0700
+@@ -253,6 +253,7 @@
      /// `executable` with `arguments`, standard input `stdin` (/dev/null when nil), standard output `stdout`, this
      /// process's standard error, and `inherit`'s descriptors (child's number: this process's), nothing else; its pid.
      /// (Process passes no descriptor beyond the standard three: a sandboxed one-shot's gdbstub listener is one.)
@@ -72,7 +75,7 @@
      static func spawn(
          _ executable: URL,
          _ arguments: [String],
-@@ -280,6 +281,14 @@
+@@ -287,6 +288,14 @@
          }
          return pid
      }
@@ -87,7 +90,7 @@
  
      /// The sibling entry's restore ramdisk (Update, else Restore), decrypted with that entry's key into `work`.
      static func siblingRamdisk(_ sib: FirmwareEntry, ipsw url: URL, work: URL) throws -> URL {
-@@ -324,6 +333,7 @@
+@@ -331,6 +340,7 @@
  
      // MARK: - Cancel
  
@@ -95,7 +98,7 @@
      /// SIGTERM: every descendant gets SIGTERM (SIGKILL after 1 s), then disk images under `staging` are
      /// force-detached before successful return. Child termination is bounded; disk
      /// query/detach retries may take longer. Failure retains staging for inspection.
-@@ -381,6 +391,13 @@
+@@ -388,6 +398,13 @@
          }
          for process in children where isSameProcess(process) { kill(process.pid, SIGKILL) }
      }

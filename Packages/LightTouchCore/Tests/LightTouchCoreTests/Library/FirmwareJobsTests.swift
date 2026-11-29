@@ -409,13 +409,13 @@ import os
         }
     }
 
-    /// Jailbreak is offered from iPhone OS 2.0 on: 1.0's afcd serves no path through afc2.
-    @Test func jailbreakIsOfferedFromIPhoneOS2() throws {
+    /// The jailbreak can be chosen on 1.x (no sandbox for Substrate to break) and where the sandbox patch resolves.
+    @Test func jailbreakWorksOn1xAndWhereTheSandboxPatchResolves() throws {
         let catalog = try FirmwareCatalog.load(from: LibraryFixtures.shippedCatalog)
-        for (id, offered) in [
-            ("m68ap-1A543a", false), ("n45ap-4B1", false), ("n72ap-5F138", true), ("n90ap-8C148", true)
+        for (id, works) in [
+            ("m68ap-1A543a", true), ("n45ap-4B1", true), ("n72ap-5F138", false), ("n90ap-8C148", true)
         ] {
-            #expect(FirmwareJobs.offersJailbreak(try #require(catalog.entry(id: id))) == offered, "\(id)")
+            #expect(FirmwareJobs.jailbreakWorks(try #require(catalog.entry(id: id))) == works, "\(id)")
         }
     }
 
@@ -673,6 +673,61 @@ import os
             #expect(e.jobs.prepareBundledIfFresh(sidebarSaved: true) == nil && e.jobs.jobs.isEmpty)
             try await Task.sleep(for: .seconds(1))
             #expect(DeviceInstance.all(state: e.state).map(\.firmware) == ["k48ap-7B500"], "still only the iPad")
+        }
+    }
+
+    /// Preparation failures report their step and structured, PII-free cause (reason, code or exitStatus) through
+    /// AppReports.sink so Firmware.preparationFailed is never blind.
+    @Test func preparationFailuresReportStructuredCause() async throws {
+        try await LibraryFixtures.withScratch { tmp in
+            let id = "k48ap-7B367"
+            var entry = Self.entry(id)
+            let data = LibraryFixtures.randomData(1 << 20)
+            let ipsw = tmp.appendingPathComponent("\(id).ipsw")
+            try data.write(to: ipsw)
+            entry["source"] = [
+                "kind": "ipsw", "url": ipsw.absoluteString, "sha1": IPSWStoreTests.sha1Hex(data), "bytes": 1 << 20
+            ]
+            entry["estimates"] = Self.smallEstimates
+            let catalog = try Self.catalog([entry], in: tmp)
+            let target = try #require(catalog.entry(id: id))
+
+            let reported = OSAllocatedUnfairLock(initialState: [(String, [String: String])]())
+            let previousSink = AppReports.sink
+            AppReports.sink = { kind, reportID, _, parameters, _ in
+                if kind == .failure { reported.withLock { $0.append((reportID, parameters)) } }
+            }
+            defer { AppReports.sink = previousSink }
+
+            for (mode, expectedReason, expectedCode) in [
+                ("error", "preparerError", "key_missing"),
+                ("crash", "preparerExited", nil),
+                ("incomplete", "publishFailed", nil)
+            ] as [(String, String, String?)] {
+                reported.withLock { $0.removeAll() }
+                let root = tmp.appendingPathComponent(mode)
+                let h = try Harness(
+                    root,
+                    catalog: catalog,
+                    preparer: try LibraryFixtures.fakePreparer(in: tmp, mode: mode)
+                )
+                h.jobs.downloadAndPrepare(target)
+                await h.settle(id)
+                #expect(h.failed(id), "\(mode) failed")
+                let params = try #require(
+                    reported.withLock { $0.first { $0.0 == "Firmware.preparationFailed" }?.1 },
+                    "\(mode) emitted Firmware.preparationFailed"
+                )
+                #expect(params["firmware"] == id)
+                #expect(params["reason"] == expectedReason, "\(mode): \(params)")
+                if let expectedCode { #expect(params["code"] == expectedCode, "\(mode): \(params)") }
+                if expectedReason == "preparerExited" {
+                    #expect(params["exitStatus"] != nil && params["exitStatus"] != "0", "\(mode): \(params)")
+                }
+                if expectedReason == "publishFailed" {
+                    #expect(params["errorDomain"] != nil && params["errorCode"] != nil, "\(mode): \(params)")
+                }
+            }
         }
     }
 

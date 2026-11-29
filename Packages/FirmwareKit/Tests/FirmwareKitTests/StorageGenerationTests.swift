@@ -30,7 +30,7 @@ struct StorageGenerationTests {
 
     @Test func intentAndLeaseBlockAnotherOwnerUntilDiscard() async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         func stoppedOwner() async throws -> UUID {
             let edit = try StorageGeneration.begin(device: device)
             #expect(throws: FirmwareError.self) { try StorageGeneration.begin(device: device) }
@@ -54,7 +54,7 @@ struct StorageGenerationTests {
     @Test(arguments: [StorageGeneration.Checkpoint.ready, .recordPublished])
     func recoveryAfterOwnerExit(at interruption: StorageGeneration.Checkpoint) async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         let id: UUID
         let expected: Data
         do {
@@ -88,7 +88,7 @@ struct StorageGenerationTests {
 
     @Test func changedRecordOrIdentityCannotBePublished() async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         let edit = try StorageGeneration.begin(device: device)
         let data = try await candidate(edit)
         var record = try DeviceRecord.object(data)
@@ -100,7 +100,7 @@ struct StorageGenerationTests {
     }
     @Test func damagedReadyGenerationCannotReplaceOriginal() async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         let id: UUID
         do {
             let edit = try StorageGeneration.begin(device: device)
@@ -123,9 +123,40 @@ struct StorageGenerationTests {
         try await resumed.close()
     }
 
+    /// The certificate's file digest reads a chip file's data extents, not its holes, so a 16 GiB store of a few
+    /// written pages takes well under a second, and a byte changed in an extent, a zero written into a hole (the
+    /// same bytes, laid out differently) or the size grown each change it.
+    @Test func sparseChipFilesAreCertifiedByTheirExtents() throws {
+        let dir = try Fixtures.tempDir("sparse-digest")
+        defer { TemporaryTrees.remove(dir) }
+        let chip = dir.appendingPathComponent("cs0.pages")
+        #expect(FileManager.default.createFile(atPath: chip.path, contents: nil))
+        let f = try FileHandle(forWritingTo: chip)
+        defer { try? f.close() }
+        func write(_ bytes: [UInt8], at offset: UInt64) throws {
+            try f.seek(toOffset: offset)
+            try f.write(contentsOf: bytes)
+            try f.synchronize()
+        }
+        try f.truncate(atOffset: 16 << 30)
+        for page in [0, 700, 1 << 20] { try write([UInt8](repeating: 0x5A, count: 4096), at: UInt64(page) * 4096) }
+        let start = ContinuousClock.now
+        let first = try StorageGeneration.sparseDigest(chip)
+        #expect(ContinuousClock.now - start < .seconds(2), "the holes were read")
+        #expect(try StorageGeneration.sparseDigest(chip) == first)
+        try write([0x5B], at: 700 * 4096 + 9)
+        let changed = try StorageGeneration.sparseDigest(chip)
+        #expect(changed != first)
+        try write([0], at: 8 << 30)
+        let filled = try StorageGeneration.sparseDigest(chip)
+        #expect(filled != changed)
+        try f.truncate(atOffset: (16 << 30) + 4096)
+        #expect(try StorageGeneration.sparseDigest(chip) != filled)
+    }
+
     @Test func wrongResumeCannotBypassPendingIntent() async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         let original = try Data(contentsOf: device.appendingPathComponent(DeviceRecord.name))
         func start() async throws -> UUID {
             let edit = try StorageGeneration.begin(device: device)
@@ -164,7 +195,7 @@ struct StorageGenerationTests {
     @Test(arguments: [false, true])
     func publicationSuspensionRetainsLeaseAndRevalidates(_ cancel: Bool) async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         let original = try Data(contentsOf: device.appendingPathComponent(DeviceRecord.name))
         let edit = try StorageGeneration.begin(device: device)
         let candidate = try await candidate(edit)
@@ -197,7 +228,7 @@ struct StorageGenerationTests {
 
     @Test func closedTransactionRejectsEveryStorageOperationAndReleasesRetainedOwner() async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         let edit = try StorageGeneration.begin(device: device)
         let candidate = try await candidate(edit)
         try await edit.close()
@@ -212,7 +243,7 @@ struct StorageGenerationTests {
 
     @Test func explicitlyClosedSharedAliasCannotConferTransactionAuthority() async throws {
         let device = try fixture()
-        defer { try? FileManager.default.removeItem(at: device) }
+        defer { TemporaryTrees.remove(device) }
         let owner = try OwnedStorageRecord.acquire(device: device)
         let edit = try StorageGeneration.begin(owner: owner)
         let original = try Data(contentsOf: device.appendingPathComponent(DeviceRecord.name))

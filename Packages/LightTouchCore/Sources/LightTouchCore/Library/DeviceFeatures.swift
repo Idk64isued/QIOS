@@ -24,7 +24,7 @@ public struct DeviceFeatures: Sendable, Equatable {
     public var freeFormScreen: Bool
     /// Prepared past Setup Assistant (FirmwareJobs.offersSkipSetup: iOS 5 and later; not the image the app ships).
     public var skipSetup: Bool
-    /// Prepared jailbroken (FirmwareJobs.offersJailbreak: iPhone OS 2.0 and later; not the image the app ships).
+    /// Prepared jailbroken (any build but the image the app ships).
     public var jailbreak: Bool
     /// Show File System edits the stopped device's store: every board (DeviceFilesystemEdits.canPerform).
     public var fileSystem: Bool
@@ -44,10 +44,18 @@ public struct DeviceFeatures: Sendable, Equatable {
         appInstalls = entry.managesApps
         freeFormScreen = board?.supportsFreeForm ?? false
         skipSetup = entry.bundled == nil && FirmwareJobs.offersSkipSetup(entry)
-        jailbreak = entry.bundled == nil && FirmwareJobs.offersJailbreak(entry)
+        jailbreak = entry.bundled == nil
         fileSystem = board != nil
         developerTools = GuestDeveloperTools.supports(build: entry.build)
         guestTools = (board?.hasGuestTools ?? false) || guestPackage
+    }
+}
+
+extension DeviceFeatures {
+    /// Install Package…: iPhone OS 1.x packages (.pxl, an Installer-era .zip, an .app) from the Mac into the stopped
+    /// device (FirmwareKit Package1x), on the iPhone and iPod touch's first iPhone OS; apps from 2.0 install as IPAs.
+    public static func installsPackages(_ entry: FirmwareCatalog.Entry) -> Bool {
+        entry.major == 1 && entry.profile?.soc == .s5l8900
     }
 }
 

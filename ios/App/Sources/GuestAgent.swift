@@ -183,7 +183,23 @@ final class GuestAgent: ObservableObject {
             forgetLastBoot()
             return
         }
-        if await getFile(Self.bootMarker) != nil { return }
+        /*
+         * Ask more than once, because getFile cannot tell "there is no such file" from "the agent did not
+         * answer", and this runs at the exact moment the agent is least likely to answer: just after it
+         * reconnected. A SpringBoard restart -- which every install causes, and which a game crashing hard can
+         * cause -- takes the agent with it, so one failed read there was being read as a reboot and everything
+         * learned about this boot was thrown away. Update 91's log caught it: the marker was rewritten at 213 s
+         * while the game that had been in front at 206 s was still in front at 215 s. Nothing had restarted but
+         * the agent.
+         *
+         * A device that really did reboot has no marker, so every attempt fails and this still reaches the right
+         * answer a few seconds later.
+         */
+        for attempt in 0..<3 {
+            if await getFile(Self.bootMarker) != nil { return }
+            if attempt < 2 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+        }
+        log("the device restarted: its /tmp is empty, so what was learned about the last boot no longer applies")
         forgetLastBoot()
         _ = await putData(Data("light touch\n".utf8), guestPath: Self.bootMarker)
     }

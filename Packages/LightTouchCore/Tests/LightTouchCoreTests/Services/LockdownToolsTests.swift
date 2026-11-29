@@ -21,7 +21,7 @@ import Testing
         echo "$2"
         """
 
-    func run(_ dir: URL, drops: Int, guest: GuestServices?) async -> (
+    func run(_ dir: URL, drops: Int, guest: GuestServices?, retryInterval: Duration = .seconds(5)) async -> (
         result: Result<String, Error>, writes: Int, seconds: Double
     ) {
         let state = dir.appendingPathComponent("state-\(UUID().uuidString)").path
@@ -34,7 +34,8 @@ import Testing
                     "America/New_York",
                     tool: dir.appendingPathComponent("lockdown-tz").path,
                     socket: state,
-                    guest: guest
+                    guest: guest,
+                    retryInterval: retryInterval
                 )
             )
         } catch { result = .failure(error) }
@@ -79,12 +80,51 @@ import Testing
     @Test func aZoneTheDeviceKeepsIsGivenUpAfterFourWrites() async throws {
         try await withTemporaryDirectoryAsync { dir in
             try script(dir.appendingPathComponent("lockdown-tz"), Self.droppingTool)
-            let r = await run(dir, drops: 99, guest: nil)
+            // the five seconds are droppedWriteWithoutAnAgentIsWrittenAgainFiveSecondsLater's
+            let r = await run(dir, drops: 99, guest: nil, retryInterval: .milliseconds(50))
             guard case .failure(DeviceToolsError.zoneKept("US/Pacific")) = r.result else {
                 Issue.record("not zoneKept: \(r)")
                 return
             }
             #expect(r.writes == 4)
+        }
+    }
+
+    @Test func agentAppliesTimeZoneAndRegionWhenLockdownKeepsItsOwnZone() async throws {
+        try await withTemporaryDirectoryAsync { dir in
+            try script(dir.appendingPathComponent("lockdown-tz"), Self.droppingTool)
+            let link = FakeGuestLink()
+            link.files["/var/db/timezone/zoneinfo/America/New_York"] = Data("TZif2".utf8)
+            link.files["/var/mobile/Library/Preferences/.GlobalPreferences.plist"] = try PropertyListSerialization.data(
+                fromPropertyList: ["AppleLanguages": ["en"]],
+                format: .binary,
+                options: 0
+            )
+            let state = dir.appendingPathComponent("state-\(UUID().uuidString)").path
+            try "99".write(toFile: state + ".drops", atomically: true, encoding: .utf8)
+            let zone = try await DeviceServices.setTimeZone(
+                "America/New_York",
+                tool: dir.appendingPathComponent("lockdown-tz").path,
+                socket: state,
+                guest: GuestServices(agent: GuestAgent(link: link, cache: GuestAgentCache())),
+                region: ClockRegion(locale: "en_US", uses24HourClock: true),
+                retryInterval: .milliseconds(10)
+            )
+            #expect(zone == "America/New_York")
+            #expect(
+                link.spawns.contains([
+                    "/bin/ln", "-sfn", "/var/db/timezone/zoneinfo/America/New_York", "/var/db/timezone/localtime"
+                ]),
+                "expected localtime relink: \(link.spawns)"
+            )
+            #expect(link.ops.contains("settime"), "expected settime op: \(link.ops)")
+            let prefsData = try #require(link.files["/var/mobile/Library/Preferences/.GlobalPreferences.plist"])
+            let prefs = try #require(
+                PropertyListSerialization.propertyList(from: prefsData, format: nil) as? [String: Any]
+            )
+            #expect(prefs["AppleLocale"] as? String == "en_US")
+            #expect(prefs["AppleICUForce24HourTime"] as? Bool == true)
+            #expect(prefs["AppleICUForce12HourTime"] as? Bool == false)
         }
     }
 

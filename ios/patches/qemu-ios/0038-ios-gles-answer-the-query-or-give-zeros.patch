@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 19:40:00 -0700
+Subject: [PATCH] ios: answer a glGet, or at least give it zeros
+
+A pname this host does not know was refused with GL_INVALID_ENUM and
+nothing written. GL agrees with that -- the buffer is untouched on
+INVALID_ENUM and a correct app does not read it. These apps read it, so
+what they got back was whatever had been on their own stack.
+
+Update 91's run, three games, three queries:
+
+  [gles] REFUSED get:0x86a4     Monopoly, then dead 23 s into starting a game
+  [gles] REFUSED get:0x8cdf     NFL 2013
+  [gles] REFUSED get:0x86a4     Monopoly Here & Now, which also calls
+                                glCurrentPaletteMatrixOES and friends
+
+0x86A4 is MAX_VERTEX_UNITS_OES and 0x8842 MAX_PALETTE_MATRICES_OES, both
+from OES_matrix_palette, which this host does not implement: the honest
+answer is none, and a game that asks can then leave skinning alone.
+0x8CDF is MAX_COLOR_ATTACHMENTS: one, which is what a framebuffer here
+has.
+
+And for everything still unknown, zeros. The refusal is still logged by
+name, so nothing is hidden; the guest simply gets a defined answer
+instead of reading its own uninitialised memory and acting on it.
+
+This does not implement OES_matrix_palette. Monopoly Here & Now's
+animated pieces need that for real.
+
+---
+  hw/arm/gles-host.c | 27 +++++++++++++++++++++++++++
+  1 file changed, 27 insertions(+)
+
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 09d5633..c844759 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -2719,6 +2719,16 @@ static unsigned gles_query_count(uint32_t pname)
+     case 0x80C8: case 0x80C9: case 0x80CA: case 0x80CB: /* BLEND_{DST,SRC}_{RGB,ALPHA} */
+     case 0x8800: case 0x8801: case 0x8802: case 0x8803: /* STENCIL_BACK_* */
+     case 0x8CA3: case 0x8CA4: case 0x8CA5:
++    /*
++     * Asked by real games and answered honestly, rather than refused.
++     *
++     *   0x86A4 MAX_VERTEX_UNITS_OES, 0x8842 MAX_PALETTE_MATRICES_OES  -- OES_matrix_palette, which this host does
++     *          not do, so the honest answer is none. Monopoly asks this one before starting a game.
++     *   0x8CDF MAX_COLOR_ATTACHMENTS -- one, which is what a framebuffer here has. NFL 2013 asks it.
++     *
++     * The value matters less than there being one: see the zero-fill below for what a refusal used to leave.
++     */
++    case 0x86A4: case 0x8842: case 0x8CDF:
+         return 1;
+     case GL_COMPRESSED_TEXTURE_FORMATS:
+         return ARRAY_SIZE(gles_compressed_formats);
+@@ -8685,10 +8695,27 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+             return 0;
+         }
+         if (!n) {
++            /*
++             * Still refused, and still said out loud -- but the guest gets zeros rather than whatever was already
++             * in the variable it passed.
++             *
++             * GL says an INVALID_ENUM query leaves the buffer alone, and a correct app would not read it. These
++             * apps read it. Monopoly asked for MAX_VERTEX_UNITS_OES, had its own stack handed back to it as the
++             * answer, and died starting a game; NFL 2013 does the same with MAX_COLOR_ATTACHMENTS. A defined
++             * answer cannot be worse than an undefined one, and the refusal above still names what was asked, so
++             * nothing is hidden by this.
++             */
+             gles_refuse("get:0x%x", pname);
++            /* One element, the width the caller's own pointer has: glGetBooleanv passes a single byte, and
++             * writing four into it would scribble on whatever the guest keeps beside that variable -- worse
++             * than the uninitialised read this exists to prevent. `v` is already zero. */
++            gles_guest_rw(cpu, a[1], (uint8_t *)&v,
++                          boolean ? sizeof(GLboolean) : sizeof(GLint), 1);
+             return gles_reject(GL_INVALID_ENUM);
+         }
+         switch (pname) {
++        case 0x86A4: case 0x8842: v.i[0] = 0; emulated = true; break;  /* no matrix palette here */
++        case 0x8CDF: v.i[0] = 1; emulated = true; break;               /* one colour attachment */
+         case GL_VERTEX_ARRAY: v.i[0] = gh.vertex.enabled; break;
+         case GL_COLOR_ARRAY: v.i[0] = gh.color.enabled; break;
+         case GL_NORMAL_ARRAY: v.i[0] = gh.normal.enabled; break;
+-- 
+2.43.0

@@ -38,18 +38,54 @@ import Foundation
             try emit(["changed": changed])
             return 0
         }
-        if command.action == .jailbreak {  // Cydia's bootstrap beside the decrypt cache, as create keeps it
+        if command.action == .jailbreak {  // Cydia's bootstrap beside the decrypt cache, as create keeps it (2.0 on)
             guard let cache = command.cache else { throw FirmwareError(.internal, "jailbreak requires --cache DIR") }
             try await StoppedVolumeEdit.jailbreak(
                 device: device,
-                bootstrap: SystemEdits.Cydia.bootstrap(
+                bootstrap: try SystemEdits.Cydia.bootstrap(
                     in: fileURL(cache).deletingLastPathComponent().appendingPathComponent("Jailbreak"),
                     log: log
                 ),
+                guestTools: {  // 1.x's Installer.app, as create finds the guest tools
+                    try command.guestTools.map(fileURL)
+                        ?? Bundle.main.executableURL.flatMap {
+                            try GuestArchive.unpacked(
+                                resources: $0.resolvingSymlinksInPath().deletingLastPathComponent()
+                                    .appendingPathComponent("../Resources").standardizedFileURL
+                            )?.appendingPathComponent("guest-tools")
+                        }
+                },
                 policy: policy,
                 log: log
             )
             try emit(["jailbroken": true])
+            return 0
+        }
+        if command.action == .installPackage {  // begin, mount, the package's files, commit
+            guard let package = command.package else {
+                throw FirmwareError(.internal, "install-package requires --package")
+            }
+            let done = try await StoppedVolumeEdit.installPackage1x(
+                device: device,
+                package: fileURL(package),
+                policy: policy,
+                log: log
+            )
+            struct Installed: Encodable { let identifier: String, apps: [String], files: [String] }
+            try emit(Installed(identifier: done.identifier, apps: done.apps, files: done.files))
+            return 0
+        }
+        if command.action == .uninstallPackage {  // begin, mount, its preremove and files, commit
+            guard let identifier = command.identifier else {
+                throw FirmwareError(.internal, "uninstall-package requires --identifier")
+            }
+            try await StoppedVolumeEdit.uninstallPackage1x(
+                device: device, identifier: identifier, policy: policy, log: log)
+            try emit(["uninstalled": identifier])
+            return 0
+        }
+        if command.action == .listPackages {  // begin, mount, the receipts, discard
+            try emit(try await StoppedVolumeEdit.installedPackages1x(device: device, policy: policy, log: log))
             return 0
         }
         guard let session = command.session.flatMap(UUID.init(uuidString:)) else {
@@ -74,7 +110,7 @@ import Foundation
         case .recover:
             try await StoppedVolumeEdit.recover(device: device, id: session, policy: policy)
             try emit(["recovered": session.uuidString])
-        case .begin, .trustAnchor, .jailbreak, .preferences: break
+        case .begin, .trustAnchor, .jailbreak, .preferences, .installPackage, .uninstallPackage, .listPackages: break
         }
         return 0
     } catch {

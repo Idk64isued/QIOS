@@ -17,7 +17,8 @@ public struct Vendor {
         (commit it when it changed; scripts/vendor-check fails the build while it differs).
 
         The pin hash covers build-support/sources.json (qemu-ios and usbmuxd commits), dependencies.json,
-        developer-disk-images.json, the patches, the recipes (build-support/recipes) and these tools
+        developer-disk-images.json, the 1.x jailbreak's Installer.app (build-support/jailbreak), the patches, the
+        recipes (build-support/recipes) and these tools
         (Packages/BuildTools). A run with the vendor directory complete only writes the
         machine options; with --release the built-in iPod is prepared again when FirmwareKit, the helper or the guest
         tools changed. Nothing here deletes a vendor directory. One run at a time: a second run waits for the first (a
@@ -85,7 +86,7 @@ public struct Vendor {
     static let guestTools = [
         "it_pbd", "it_prefs", "it_msmquiet.dylib", "it_seal", "it_keybag", "libappsync.dylib",
         "OpenGLES", "gles-names.h", "OpenGLES-1x", "opengles-1x.exports", "armv6.itpack", "armv7.itpack",
-        "sblaunch", "sbdlicon", "it_agent", "it_typein.dylib", "it_keybag-armv6",
+        "sblaunch", "sbdlicon", "it_agent", "it_typein.dylib", "it_typein-armv7.dylib", "it_keybag-armv6",
         // the iPhone 5 recipe's restore initializer, its MobileGestalt worker, the launchd cache template and the
         // armv7 httpget its image carries
         "it_initialize", "it_mobilegestalt", "launchd-cache-template", "httpget-armv7"
@@ -605,6 +606,8 @@ public struct Vendor {
         remove(packed)
         try copy(guestRoot.appendingPathComponent("ipad-guest-tools"), packed.appendingPathComponent("guest-tools"))
         try copy(developer, packed.appendingPathComponent("developer-tools"))
+        // The 1.x jailbreak's Installer.app (FirmwareKit SystemEdits.InstallerApp, which checks its SHA-1).
+        try copy(root.appendingPathComponent("build-support/jailbreak"), packed.appendingPathComponent("jailbreak"))
         for name in Self.ipodTools {
             try copy(
                 guestRoot.appendingPathComponent("guest-tools/\(name)"),

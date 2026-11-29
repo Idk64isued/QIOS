@@ -99,8 +99,9 @@ extension MainWindowController {
         case .jailbreak:
             alert.messageText = "Jailbreak \(count == 1 ? name(batch.targets[0]) : "\(count) devices")?"
             let substrate = batch.targets.contains { (3...6).contains($0.major) }
+            let cydia = batch.targets.contains { $0.major >= 2 }
             info =
-                "Adds Cydia\(substrate ? ", Substrate on iOS 4 to 6," : "") and afc2, which shows the whole file system in Files, to \(names). Erase All Content and Settings removes them."
+                "Adds \(cydia ? "Cydia\(substrate ? ", Substrate on iOS 4 to 6," : "") and " : "Installer.app and ")afc2, which shows the whole file system in Files, to \(names)\(cydia && batch.targets.contains { $0.major == 1 } ? " (Installer.app instead of Cydia on iPhone OS 1)" : ""). Erase All Content and Settings removes them."
             alert.addButton(withTitle: "Jailbreak")
         default:
             alert.messageText = "Erase \(count == 1 ? name(batch.targets[0]) : "\(count) devices")?"
@@ -212,6 +213,90 @@ extension MainWindowController {
     @objc func jailbreakDevice(_ sender: Any?) {
         if let batch = library.commandBatch(.jailbreak) { return perform(batch) }
         selectedEntry.map { perform(.jailbreak, for: $0) }
+    }
+
+    /// Install Package… (iPhone OS 1.x, stopped): a .pxl, an Installer-era .zip or an .app into the device, its
+    /// progress in the device area (DeviceFilesystemEdits.install(package:)). The device boots with it.
+    func canInstallPackage(_ entry: FirmwareCatalog.Entry) -> Bool {
+        guard DeviceFeatures.installsPackages(entry), let instance = host.instance(for: entry),
+            host.row(for: entry).allows(.openFilesystem, canDownload: FirmwareJobs.shared.canDownload)
+        else { return false }
+        return DeviceFilesystemEdits.shared.canInstallPackage(instance)
+    }
+    @objc func installPackage(_ sender: Any?) {
+        guard let entry = selectedEntry, canInstallPackage(entry), let window, window.attachedSheet == nil else {
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.zip, .applicationBundle] + [UTType(filenameExtension: "pxl")].compactMap { $0 }
+        panel.message = "Choose an iPhone OS 1 package: a .pxl, an Installer .zip or an app."
+        panel.prompt = "Install"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            // Asked again on the answer: the device may have started while the panel was up.
+            guard response == .OK, let self, let url = panel.url, canInstallPackage(entry),
+                let instance = host.instance(for: entry)
+            else { return }
+            DeviceFilesystemEdits.shared.install(
+                package: url,
+                entry: entry,
+                instance: instance,
+                library: host.library,
+                releaseStopped: { [host] in await host.releaseStopped(for: entry) }
+            )
+        }
+    }
+
+    /// Uninstall Package… (iPhone OS 1.x, stopped): the packages their receipts name, read from the device, one
+    /// chosen and removed as its receipt says (DeviceFilesystemEdits.uninstall(package:)).
+    @objc func uninstallPackage(_ sender: Any?) {
+        guard let entry = selectedEntry, canInstallPackage(entry), let window, window.attachedSheet == nil,
+            let instance = host.instance(for: entry)
+        else { return }
+        let edits = DeviceFilesystemEdits.shared
+        Task { [weak self] in
+            guard let self,
+                let packages = await edits.installedPackages(
+                    entry: entry,
+                    instance: instance,
+                    library: host.library,
+                    releaseStopped: { [host] in await host.releaseStopped(for: entry) }
+                ),
+                window.attachedSheet == nil
+            else { return }
+            let alert = NSAlert()
+            guard !packages.isEmpty else {
+                alert.messageText = "No packages are installed"
+                alert.informativeText = "Packages installed with Install Package… are listed here."
+                alert.beginSheetModal(for: window) { _ in }
+                return
+            }
+            alert.messageText = "Uninstall a package from \(name(entry))?"
+            alert.informativeText = "The files it installed are removed. Files it replaced and files it keeps stay."
+            let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26), pullsDown: false)
+            for package in packages {  // one item each, even with the same title
+                popup.menu?.addItem(
+                    withTitle: package.version.map { "\(package.name) \($0)" } ?? package.name,
+                    action: nil,
+                    keyEquivalent: ""
+                )
+            }
+            alert.accessoryView = popup
+            alert.addButton(withTitle: "Uninstall")
+            alert.addButton(withTitle: "Cancel")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                // Asked again on the answer: the device may have started while the question was up.
+                guard response == .alertFirstButtonReturn, let self, canInstallPackage(entry),
+                    let instance = host.instance(for: entry)
+                else { return }
+                edits.uninstall(
+                    package: packages[popup.indexOfSelectedItem],
+                    entry: entry,
+                    instance: instance,
+                    library: host.library,
+                    releaseStopped: { [host] in await host.releaseStopped(for: entry) }
+                )
+            }
+        }
     }
 
     /// Jailbreak…: asked, then the stopped device's edit, its progress in the device area (DeviceFilesystemEdits).

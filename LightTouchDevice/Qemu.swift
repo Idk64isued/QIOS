@@ -20,6 +20,8 @@ final class Qemu: @unchecked Sendable {
     /// The libqemu-arm.dylib C API major version this helper binds.
     static let apiMajor: UInt32 = 2
     let path: String
+    /// API 2.6: qemu_ios_ui_frame's pixels come opaque, so the helper's copy need not force alpha.
+    let framesOpaque: Bool
     private let handle: UnsafeMutableRawPointer
 
     /// Candidates in order; the first that loads wins.
@@ -57,6 +59,7 @@ final class Qemu: @unchecked Sendable {
             )
         }
         self.handle = handle
+        framesOpaque = version & 0xffff >= 6
         var info = Dl_info()
         if let p = dlsym(handle, "qemu_ios_main"), dladdr(p, &info) != 0, let name = info.dli_fname {
             self.path = String(cString: name)
@@ -94,7 +97,11 @@ final class Qemu: @unchecked Sendable {
         (@convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32).self
     )
     lazy var deviceInfoAt = sym("qemu_ios_device_info_at", (@convention(c) (Int32) -> UnsafeRawPointer?).self)
-    lazy var attach = sym("qemu_ios_ui_attach", (@convention(c) (UnsafeRawPointer?, UnsafeRawPointer?) -> Void).self)
+    /// The callback runs on the QEMU thread, with the BQL held, for each new frame; the host outlives QEMU.
+    lazy var attach = sym(
+        "qemu_ios_ui_attach",
+        (@convention(c) ((@convention(c) (UnsafeMutableRawPointer?) -> Void)?, UnsafeMutableRawPointer?) -> Void).self
+    )
     lazy var frame = sym(
         "qemu_ios_ui_frame",
         (@convention(c) (

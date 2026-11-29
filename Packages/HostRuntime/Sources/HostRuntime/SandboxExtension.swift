@@ -1,5 +1,6 @@
 // A sandboxed LightTouchDevice's files, granted by the unsandboxed process that spawns it (the app's DeviceLink,
-// firmwarekit's one-shots, the harness). Everything that issues or takes a grant is here.
+// firmwarekit's one-shots, the harness), and a sandboxed LightTouchServices' (ServicesSandbox). Everything that
+// issues or takes a grant is here.
 //
 // - libsystem_sandbox's file extensions (SPI, every symbol and flag looked up at run time; WebKit's and Chromium's
 //   helpers take their files the same way). A missing symbol or flag issues nothing, so a sandboxed boot fails at
@@ -90,8 +91,10 @@ public nonisolated enum SandboxExtension {
             let call = unsafeBitCast(s, to: IssueToPID.self)
             issue = { call($0.rawValue, $1, flags, pid) }
         }
-        let writable = (grants.filter { $0.access == .readWrite }.map(\.path) + [HelperSandbox.groupContainer.path])
-            .compactMap(canonical)
+        let writable =
+            (grants.filter { $0.access == .readWrite }.map(\.path) + [
+                HelperSandbox.groupContainer.path, ServicesSandbox.container.path
+            ]).compactMap(canonical)
         let denied = Set(deny.compactMap { canonical($0.path) })
         var tokens: [String] = []
         var refused: [String] = []
@@ -103,7 +106,9 @@ public nonisolated enum SandboxExtension {
                 refused.append("\(grant.path) (missing)")
                 continue
             }
-            if let why = plantedLink(grant.path, under: writable) ?? deniedReason(real, grant.access, denied) {
+            if let why = writableLink(grant) ?? plantedLink(grant.path, under: writable)
+                ?? deniedReason(real, grant.access, denied)
+            {
                 refused.append("\(grant.path) (\(why))")
                 continue
             }
@@ -154,6 +159,16 @@ public nonisolated enum SandboxExtension {
 
     static func inside(_ path: String, _ root: String) -> Bool {
         path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+    }
+
+    /// A read-write grant that is itself a symlink: a single file granted (nor.bin) the helper can replace with a link
+    /// to anything, its folder not being one it writes, which plantedLink alone would then follow into a grant.
+    static func writableLink(_ grant: Grant) -> String? {
+        var info = stat()
+        guard grant.access == .readWrite, lstat(grant.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK else {
+            return nil
+        }
+        return "a symlink, granted read-write"
     }
 
     /// A symlink on `path` whose folder is inside one of `roots` (canonical), which the helper could have made.

@@ -36,7 +36,8 @@ struct Inputs: ParsableArguments {
         name: [.customLong("keep-work"), .customLong("keep")],
         help: """
             Keeps all of a passed run's work directory: by default only its logs, events and summary.txt stay \
-            (overlays, NAND copies, the guest archive and frames go). A failed run keeps everything.
+            (overlays, NAND copies, the guest archive and frames go). A failed run keeps everything but its NAND \
+            copies (a base's and an overlay's nand/).
             """
     )
     var keepWork = false
@@ -48,6 +49,14 @@ struct Inputs: ParsableArguments {
             """
     )
     var allowStale = false
+    @Flag(
+        help: """
+            Checks that need only a booted, unlocked Home screen (clipboard, flick, keyboard, scrolltop, respring) \
+            resume a cached snapshot of one instead of booting cold; it is taken on first use and keyed by the base's \
+            lock, the dylib, the helper and the guest package (HomeSnapshot.swift). Every other check boots cold.
+            """
+    )
+    var fromSnapshot = false
 
     func validate() throws {
         if app != nil, dylib != nil {
@@ -76,7 +85,7 @@ struct Sessions: ParsableCommand {
             HelperBootCheck.self, PhoneCheck.self, RotationCheck.self, KeyboardCheck.self, FlickCheck.self,
             ScrollTopCheck.self, MatrixCheck.self, AffectedCheck.self, ListingsCheck.self, ResumeCheck.self,
             TweaksCheck.self, RespringCheck.self, ClipboardCheck.self, ToldCheck.self, BasesCheck.self,
-            ReprepareCheck.self
+            ReprepareCheck.self, PerfCheck.self
         ]
     )
 }
@@ -120,6 +129,8 @@ struct SingleCheck: ParsableCommand {
     var media: [URL] = []
     @Option(help: "Where itmedia and itphoto are (default: the pinned qemu-ios's contrib/it-media).", transform: path)
     var mediaTools: URL?
+    @Option(help: "iPhone OS 1.x: the iTunesDB signed wrong (another device's hash58) or none after the import.")
+    var mediaHash: String?
     @Flag(help: "The base was prepared with --skip-setup: no Setup page, Setup's answers from the Mac.")
     var skipSetup = false
     @Option(help: "The base was prepared with create --language TAG: the guest's language and region are TAG's.")
@@ -142,12 +153,29 @@ struct SingleCheck: ParsableCommand {
             """
     )
     var network = false
+    @Option(
+        help: """
+            1.x, with --jailbreak: a .pxl, .zip or .app installed into the stopped device before it boots \
+            (repeatable; implies --managed); afc2 must list what it installed.
+            """,
+        transform: path
+    )
+    var package: [URL] = []
+    @Flag(
+        help: """
+            With --package: each uninstalled again (firmwarekit edit --action uninstall-package) before the boot; \
+            afc2 must list none of what it installed, and Home is the jailbroken one.
+            """
+    )
+    var uninstallPackages = false
     @Option(help: "Install a newer build of the same app over it; its data must stay.", transform: path)
     var upgradeIPA: URL?
     @Option(help: "With --reboot: boot 2 asks for TZ.") var secondZone: String?
     @Option(help: "lockdown-tz also sets LOCALE as the region, as the app sets the Mac's (ClockRegion.mac).")
     var region: String?
     @Flag(help: "Shut down with the host's power gesture (iPod/1G).") var hostPowerGesture = false
+    @Flag(help: "After AFC: the cable pulled (lockdown must go) and plugged back (lockdown and AFC must return).")
+    var replug = false
     @Option(help: "N boots, AFC at lockdown's first answer, then Stop.") var afcRace: Int?
     @Option(help: "Free-form Apply at WxH (as the panel scans) from Home: the frame, the dock row, a tap.")
     var panel: String?
@@ -334,6 +362,18 @@ struct ScrollTopCheck: ParsableCommand {
     @OptionGroup var inputs: Inputs
 
     func run() { scrollTopCheck(self) }
+}
+
+struct PerfCheck: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "perf",
+        abstract: "The helper's CPU at a still Home screen, and frames/s while Home pages are dragged (3.0 on)."
+    )
+    @Argument var base: String
+    @Option(help: "Drags there and back.") var rounds = 5
+    @OptionGroup var inputs: Inputs
+
+    func run() { perfCheck(self) }
 }
 
 struct FlickCheck: ParsableCommand {

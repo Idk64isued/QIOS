@@ -24,6 +24,12 @@ struct BootTests {
                     btMAC: "02:11:22:33:44:67"
                 )
         )
+        // iPhone 5 (n42ap) hashes decimal ECID instead of IMEI
+        let n42Identity: [String: Any] = [
+            "serial-number": "ZVWXKD7XCTJ", "unique-chip-id": "0x38d732dceb",
+            "wifi-mac": "02:ea:03:a4:7b:c4", "bt-mac": "02:ea:03:a4:7b:c5"
+        ]
+        #expect(IPhoneIdentity.ecidUDID(from: n42Identity) == "923f4573c7e2696822e7fe89d75495ea9e61ca18")
         for (board, machine) in [(Board.n90, "iPhone-4"), (.n88, "n88"), (.k48, "ipad1")] {
             let f = try Fixture(board: board, strategy: "kboot", identity: identity)
             defer { try? FileManager.default.removeItem(at: f.root) }
@@ -102,6 +108,27 @@ struct BootTests {
             #expect(try !machine(false).contains("gl-renderer"), "\(board)")
             // a snapshot resumes on CGL, whose GL state it holds
             #expect(try !machine(true, restore: ["-incoming", "file:/s"]).contains("gl-renderer"), "\(board)")
+        }
+    }
+
+    /// A snapshot's restore reaches every board's command line: the original iPhone's and iPod touch 1G's recipe took
+    /// none, so a resume of one cold-booted it.
+    @Test func restoreReachesEachBoardsCommandLine() throws {
+        for board in [Board.m68, .n72, .n88, .k48, .n81, .n90] {
+            let f = try Fixture(board: board, strategy: board == .m68 ? "iboot" : board == .n72 ? "bootrom" : "kboot")
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let argv = try f.prepare(board).configuration(
+                bootArgs: "",
+                usbAddress: nil,
+                wifi: true,
+                guestPackage: nil,
+                serial: "null",
+                audio: [],
+                netdev: "user,id=wifi0",
+                restore: ["-incoming", "file:/s"]
+            ).argv
+            let at = argv.firstIndex(of: "-incoming")
+            #expect(at.map { argv[$0 + 1] } == "file:/s", "\(board)")
         }
     }
 

@@ -115,6 +115,7 @@ public enum StoppedVolumeEdit {
         else { throw FirmwareError(.unsupported, "invalid device metadata") }
         defer { withExtendedLifetime(owner) {} }
         let source = VolumeExport.ResolvedSource(owner: owner)
+        if let overlay = source.overlay { try refuseLinks(overlay) }  // before anything reads it
         if try VolumeRebuild.board(of: source.base) == .ipad {
             return (try StorageGeneration.begin(owner: owner), source, paths, bytes)
         }
@@ -204,7 +205,8 @@ public enum StoppedVolumeEdit {
     }
 
     /// `amend`: after the volumes' metadata is settled and before the store is built, with the system volume's image
-    /// and the generation's (writable) base; the members it returns go into the generation's lock. YaFTL and N72 only.
+    /// and the generation's (writable) base; the members it returns go into the generation's lock. On a 1.x (legacy
+    /// FTL) store the base keeps its boot files: only the lock takes the members.
     nonisolated(nonsending) public static func commit(
         device: URL,
         id: UUID,
@@ -229,7 +231,13 @@ public enum StoppedVolumeEdit {
                 )
             }
             if (try? VolumeRebuild.board(of: edit.base.appendingPathComponent("nand"))) == .legacy {
-                guard amend == nil else { throw FirmwareError(.unsupported, "this edit needs a YaFTL or N72 store") }
+                if let amend {  // the 1.x jailbreak's lock member (StoppedVolumeEdit.jailbreak1x)
+                    let lockURL = edit.base.appendingPathComponent("device.lock.json")
+                    var lock = try object(lockURL)
+                    try makeWritable(edit.base)
+                    lock.merge(try amend(session.image, edit.base)) { $1 }
+                    try StorageGeneration.write(try DeviceLock(json: lock).data(), to: lockURL)
+                }
                 try await commitLegacy(edit: edit, image: session.image, log: log)
                 return
             }
@@ -561,8 +569,19 @@ public enum StoppedVolumeEdit {
         return value
     }
     private static func clone(_ source: URL, to destination: URL) throws {
-        guard clonefile(source.path, destination.path, 0) == 0 else {
+        try refuseLinks(source)
+        guard clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
             throw FirmwareError(.internal, "clone staging: \(String(cString: strerror(errno)))")
+        }
+    }
+    /// What a stopped edit reads and clones is the device's, and its sandboxed helper writes the overlay and the
+    /// NOR: a link there (or the overlay itself a link) would lead this unsandboxed edit's reads and writes out of
+    /// the device's folder, a host file into the guest or the guest's pages over a host file. None is taken.
+    private static func refuseLinks(_ url: URL) throws {
+        let walk = fm.enumerator(at: url, includingPropertiesForKeys: [.isSymbolicLinkKey])  // never enters a link
+        for item in [url] + (walk?.compactMap { $0 as? URL } ?? [])
+        where try item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true {
+            throw FirmwareError(.unsupported, "\(item.path) is a link; a stopped edit takes none from the device")
         }
     }
     private static func makeWritable(_ directory: URL) throws {

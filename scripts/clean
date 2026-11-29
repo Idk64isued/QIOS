@@ -8,16 +8,23 @@
 #
 # Vendor directories (LTM_VENDOR_ROOT, default ~/Developer/ltm-vendor.noindex): keeps the pin key of every remaining
 #   checkout of this repository (the release worktree's among them), any a build/vendor in one names, and the
-#   newest; removes the rest (and prunes their qemu-ios worktrees).
+#   newest; removes the rest (and prunes their qemu-ios worktrees). Their static/<key> prefixes: keeps those a kept
+#   vendor directory's native build names (work/.../native-build.json) and the newest; removes the rest.
+# tests/sessions' shared tools (LTM_SESSIONS_TOOLS, default <scratch root>/.sessions-tools/<key>): keeps the key of
+#   each remaining checkout's tree, and any used (its folder touched) in N days; removes the rest.
 # Worktrees of this repository and the pinned qemu-ios's: only managed ones (under a repository's .claude/worktrees
 #   or LTM_WORKTREE_ROOT, default ~/Developer/ltm-worktrees.noindex), and only when unlocked, with no uncommitted or
 #   untracked file, every commit on a remote, untouched for LTM_CLEAN_IDLE_HOURS (default 24) and open in no
 #   process. `git worktree remove` without --force, then the branch. Also their scratch and DerivedData. A worktree
 #   whose scratch directory (<scratch root>/<worktree name>/) holds `.abandoned` may have commits on no remote: it is
-#   removed when clean, and its branch kept.
-# Scratch (LTM_SCRATCH_ROOT, default ~/Developer/ltm-scratch.noindex): a task directory with nothing modified in N
-#   days, or whose `.worktree` file names a worktree that is gone.
+#   removed when clean, and its branch kept; with uncommitted changes it is kept, and its line says to commit or discard
+#   them.
+# Scratch (LTM_SCRATCH_ROOT, default ~/Developer/ltm-scratch.noindex): a task directory whose `.worktree` file names a
+#   worktree that is gone, or with none and no file but .DS_Store modified in N days. One whose worktree is still
+#   there holds its markers (.worktree, .abandoned) and is kept with it.
 # DerivedData of this project whose workspace is gone.
+# JIT dumps (qemu-ios's LTM_JITDUMP): ltm-jit-<pid>.bin in the helpers' containers' tmp (LTM_CONTAINERS, default
+#   ~/Library/Containers) and TMPDIR whose process has ended and that nothing wrote in N days.
 # --snapshots also asks Time Machine to thin local snapshots (tmutil thinlocalsnapshots).
 # Anything an open process holds (lsof) is kept.
 set -uo pipefail
@@ -39,6 +46,8 @@ SCRATCH_ROOT="${LTM_SCRATCH_ROOT:-$HOME/Developer/ltm-scratch.noindex}"
 WORKTREE_ROOT="${LTM_WORKTREE_ROOT:-$HOME/Developer/ltm-worktrees.noindex}"
 DERIVED="${LTM_DERIVED_DATA:-$HOME/Library/Developer/Xcode/DerivedData}"
 IDLE_HOURS="${LTM_CLEAN_IDLE_HOURS:-24}"
+TOOLS="${LTM_SESSIONS_TOOLS:-$SCRATCH_ROOT/.sessions-tools}"
+CONTAINERS="${LTM_CONTAINERS:-$HOME/Library/Containers}"
 main_of() { (cd "$1" && cd "$(git rev-parse --git-common-dir)/.." && pwd -P); }
 LTM="$(main_of "$ROOT")"
 qemu_path="$(plutil -extract qemu-ios.path raw -o - "$ROOT/build-support/sources.json" 2>/dev/null)"
@@ -74,7 +83,11 @@ worktree_verdict() {
     [[ "$path" == "$QEMU_PIN" ]] && { echo "keep the pinned qemu-ios checkout"; return; }
     [[ -n "$locked" ]] && { echo "keep locked"; return; }
     [[ -d "$path" ]] || { echo "remove missing (prune)"; return; }
-    [[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$path" status --porcelain 2>/dev/null)" ]] || { echo "keep uncommitted or untracked changes"; return; }
+    if [[ -n "$(GIT_OPTIONAL_LOCKS=0 git -C "$path" status --porcelain 2>/dev/null)" ]]; then
+        [[ -f "$SCRATCH_ROOT/$(basename "$path")/.abandoned" ]] \
+            && { echo "keep abandoned, but with uncommitted or untracked changes: commit them on its branch or discard them (git -C $path reset --hard && git -C $path clean -fd), and it goes"; return; }
+        echo "keep uncommitted or untracked changes"; return
+    fi
     is_open "$path" && { echo "keep open in a process"; return; }
     if [[ -n "$(git -C "$path" rev-list -n1 HEAD --not --remotes 2>/dev/null)" ]]; then
         [[ -f "$SCRATCH_ROOT/$(basename "$path")/.abandoned" ]] && { echo "remove abandoned (branch kept)"; return; }
@@ -87,6 +100,19 @@ worktree_verdict() {
     echo "remove clean, landed and idle"
 }
 act() { ((YES)) && "$@"; }
+# tools_key CHECKOUT: the key tests/sessions shares the checkout's Debug tools under (Inputs.swift's sourceKey, which
+# this follows input for input), or nothing when what they're built from has uncommitted changes; $xcode is
+# `xcodebuild -version`
+tools_key() {
+    local paths=(LightTouchDevice LightTouchServices Packages Configuration LightTouchMac.xcodeproj build-support) trees
+    [[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain -- "${paths[@]}" 2>/dev/null)" ]] || return 0
+    trees="$(git -C "$1" rev-parse "${paths[@]/#/HEAD:}" 2>/dev/null)" || return 0
+    {
+        printf '%s\n\n%s\n%s\n' "$trees" "$("$1/scripts/vendor-check" --print 2>/dev/null)" "${LTM_HELPER_SANDBOX:-YES}"
+        cat "$1/Configuration/Local.xcconfig" 2>/dev/null
+        printf '\n%s\n\nlayout 2' "$xcode"
+    } | shasum -a 256 | cut -c1-20
+}
 
 live=()   # the checkouts of this repository that stay
 removed=()
@@ -126,6 +152,12 @@ done
 [[ -n "$ONLY" && ${#removed[@]} -eq 0 ]] && { echo "nothing removed: $ONLY is not a removable managed worktree"; exit 1; }
 gone() { local p; for p in "${removed[@]+"${removed[@]}"}"; do [[ "$1/" == "$p/"* ]] && return 0; done; [[ ! -e "$1" ]]; }
 
+# stale DIR: no file in DIR but Finder's .DS_Store (which also makes the folder it lands in new) modified in $DAYS
+# days; a DIR with no other file at all by its own age
+stale() {
+    [[ -z "$(find "$1" ! -type d ! -name .DS_Store -mtime "-$DAYS" -print -quit 2>/dev/null)" ]] || return 1
+    [[ -n "$(find "$1" ! -type d ! -name .DS_Store -print -quit 2>/dev/null)" ]] || [[ -z "$(find "$1" -maxdepth 0 -mtime "-$DAYS" 2>/dev/null)" ]]
+}
 echo "== scratch ($SCRATCH_ROOT)"
 for dir in "$SCRATCH_ROOT"/*/; do
     [[ -d "$dir" ]] || continue
@@ -136,7 +168,8 @@ for dir in "$SCRATCH_ROOT"/*/; do
     fi
     if is_open "$dir"; then say keep "$dir" "open in a process"
     elif [[ -n "$owner" ]] && gone "$owner"; then say remove "$dir" "its worktree $owner is gone"; act rm -rf "$dir"
-    elif [[ -z "$(find "$dir" -mtime "-$DAYS" -print -quit 2>/dev/null)" ]]; then say remove "$dir" "nothing modified in $DAYS days"; act rm -rf "$dir"
+    elif [[ -n "$owner" ]]; then say keep "$dir" "its worktree $owner is still there"
+    elif stale "$dir"; then say remove "$dir" "nothing modified in $DAYS days"; act rm -rf "$dir"
     else say keep "$dir" "modified in the last $DAYS days"
     fi
 done
@@ -161,17 +194,58 @@ if [[ -z "$ONLY" ]]; then
     done
     newest="$(ls -t "$VENDOR_ROOT"/*/vendor.json 2>/dev/null | head -1)"
     [[ -n "$newest" ]] && { keep+=("$(basename "$(dirname "$newest")")"); why+=("the newest"); }
-    pruned=0
+    pruned=0 used=""
     for dir in "$VENDOR_ROOT"/*/; do
         dir="${dir%/}" name="$(basename "${dir%/}")" reason=""
         [[ "$name" =~ ^[0-9a-f]{12}$ ]] || continue
         for i in "${!keep[@]}"; do [[ "${keep[i]}" == "$name" ]] && { reason="${why[i]}"; break; }; done
         if [[ -n "$reason" ]]; then say keep "$dir" "$reason"
         elif is_open "$dir"; then say keep "$dir" "open in a process"
-        else say remove "$dir" "no checkout's pins"; act rm -rf "$dir"; pruned=1
+        else say remove "$dir" "no checkout's pins"; act rm -rf "$dir"; pruned=1; continue
         fi
+        # the static prefix its native build linked, which its native-build.json records by path
+        used+=" $(grep -ohE '/static/[0-9a-f]{12}/' "$dir"/work/native/*/native-build.json "$dir"/work/universal/native-build.json 2>/dev/null | cut -d/ -f3 | sort -u | tr '\n' ' ')"
     done
     ((pruned && YES)) && [[ -n "$QEMU" ]] && git -C "$QEMU" worktree prune
+
+    echo "== static prefixes ($VENDOR_ROOT/static)"
+    newest="$(ls -t "$VENDOR_ROOT"/static/*/*/static-build.json 2>/dev/null | head -1)"
+    newest="${newest%/*/static-build.json}"
+    for dir in "$VENDOR_ROOT"/static/*/; do
+        dir="${dir%/}" name="${dir##*/}"
+        [[ "$name" =~ ^[0-9a-f]{12}$ ]] || continue
+        if [[ "$used " == *" $name "* ]]; then say keep "$dir" "a kept vendor directory's native build"
+        elif [[ "$dir" == "$newest" ]]; then say keep "$dir" "the newest"
+        elif is_open "$dir"; then say keep "$dir" "open in a process"
+        else say remove "$dir" "no kept vendor directory's native build"; act rm -rf "$dir"
+        fi
+    done
+
+    echo "== sessions tools ($TOOLS)"
+    xcode="$(xcodebuild -version 2>/dev/null)" current=" "
+    for checkout in "${live[@]+"${live[@]}"}"; do current+="$(tools_key "$checkout") "; done
+    for dir in "$TOOLS"/*/; do
+        dir="${dir%/}"
+        [[ -d "$dir" ]] || continue
+        if [[ "$current" == *" ${dir##*/} "* ]]; then say keep "$dir" "a checkout's current tree"
+        elif is_open "$dir"; then say keep "$dir" "open in a process"
+        elif [[ -z "$(find "$dir" -maxdepth 0 -mtime "-$DAYS" 2>/dev/null)" ]]; then say remove "$dir" "unused in $DAYS days"; act rm -rf "$dir"
+        else say keep "$dir" "used in the last $DAYS days"
+        fi
+    done
+
+    # qemu-ios's LTM_JITDUMP diagnostic writes $TMPDIR/ltm-jit-<pid>.bin (a helper's: its container's tmp) to be read
+    # after the run, so a dump outlives its process (1.2 GB from one helper's boots)
+    echo "== JIT dumps"
+    for f in "$CONTAINERS"/gold.samhenri.LightTouchMac*/Data/tmp/ltm-jit-*.bin "${TMPDIR:-/tmp}"/ltm-jit-*.bin; do
+        [[ -f "$f" ]] || continue
+        pid="${f##*/ltm-jit-}" pid="${pid%.bin}"
+        if [[ ! "$pid" =~ ^[0-9]+$ ]] || ps -p "$pid" > /dev/null; then say keep "$f" "process $pid is running"
+        elif is_open "$f"; then say keep "$f" "open in a process"
+        elif [[ -n "$(find "$f" -mtime "-$DAYS" 2>/dev/null)" ]]; then say keep "$f" "written in the last $DAYS days"
+        else say remove "$f" "process $pid has ended"; act rm -f "$f"
+        fi
+    done
 fi
 
 if ((SNAPSHOTS)); then

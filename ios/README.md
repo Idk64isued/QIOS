@@ -461,6 +461,10 @@ can't download alongside yet.
   RGB formats (no alpha to lose), RGBA4444 for the others. Half the texture memory on every renderer, in two types
   ANGLE already handles, where 0035's pass-through saves 8x but only where the driver truly supports it. The
   conversion is in place: the output is half the input and is written behind the read.
+- `patches/qemu-ios/0038`: an unknown `glGet*` pname wrote nothing back, so the guest read its own stack as the
+  answer. `MAX_VERTEX_UNITS_OES` (0x86A4) and `MAX_PALETTE_MATRICES_OES` (0x8842) now answer 0 (no
+  OES_matrix_palette here) and `MAX_COLOR_ATTACHMENTS` (0x8CDF) answers 1; everything still unknown gets zeros,
+  with the refusal logged as before. Monopoly asks 0x86A4 immediately before starting a game.
 - `guest-helper/lt-locate.S`: sets the device's location through CoreLocation's `CLSimulationManager` (as Xcode's
   DTSimulateLocation does), for boards without a GPS receiver on iOS 5+. The one helper `build.py` signs: an ad-hoc
   `ldid -S`-style signature carrying `com.apple.locationd.simulation`, which locationd requires. Its strings sit at

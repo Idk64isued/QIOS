@@ -23,8 +23,9 @@ struct ReleaseAppStaticTests {
         #expect(result.succeeded, "\(result.error)")
     }
 
-    /// The helper's entitlements are exactly its build's (LightTouchDevice-Sandbox.entitlements, unless the release was
-    /// built with LTM_HELPER_SANDBOX=NO), and the app carries the helper's app group exactly when the helper does.
+    /// The helpers' entitlements are exactly their build's (LightTouchDevice-Sandbox and LightTouchServices-Sandbox,
+    /// unless the release was built with LTM_HELPER_SANDBOX=NO), and the app carries their app groups exactly when they
+    /// do. usbmuxd has none of its own: it runs in the services helper's sandbox.
     @Test func everyExecutableIsHardenedUniversalAndEntitledAsDeclared() throws {
         let sandbox = helperSandbox
         func entitlements(_ name: String) throws -> NSDictionary {
@@ -34,10 +35,19 @@ struct ReleaseAppStaticTests {
             ) as! NSDictionary
         }
         let qemu = try entitlements(sandbox ? "LightTouchDevice-Sandbox" : "LightTouchDevice")
-        let appEntitlements: NSDictionary =
+        let services = sandbox ? try entitlements("LightTouchServices-Sandbox") : NSDictionary()
+        let appBase: [String: Any] =
             sandbox
-            ? try entitlements("LightTouchMac-Sandbox")
+            ? try entitlements("LightTouchMac-Sandbox") as! [String: Any]
             : ["com.apple.security.personal-information.location": true]
+        // Release embeds the Developer ID provisioning profile (Configuration/App.xcconfig, ExportOptions.plist) so
+        // macOS honors the app's group entitlements; Xcode adds these two profile-bound keys when signing with it.
+        var appExpected = appBase
+        if FileManager.default.fileExists(atPath: contents.appendingPathComponent("embedded.provisionprofile").path) {
+            appExpected["com.apple.application-identifier"] = "SM75355Y6R.gold.samhenri.LightTouchMac"
+            appExpected["com.apple.developer.team-identifier"] = "SM75355Y6R"
+        }
+        let appEntitlements = NSDictionary(dictionary: appExpected)
         let binaries = ReleaseApp.binaries(in: app)
         #expect(binaries.count > 5)
         let resources = binaries.filter { $0.path.hasPrefix(contents.appendingPathComponent("Resources").path + "/") }
@@ -64,6 +74,7 @@ struct ReleaseAppStaticTests {
             let want: NSDictionary =
                 switch binary.lastPathComponent {
                 case "LightTouchDevice": qemu
+                case "LightTouchServices": services
                 case "LightTouch": appEntitlements
                 // as Sparkle signs it; the export keeps it
                 case "Autoupdate": ["com.apple.application-identifier": "org.sparkle-project.Sparkle.Autoupdate"]

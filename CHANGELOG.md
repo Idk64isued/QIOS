@@ -3,6 +3,61 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Update 93 — Catching Up With Upstream
+
+**Do these two things in the same commit.** This update only works after the upstream sync, and the sync only works
+with this update. Either one alone breaks on-device firmware preparation.
+
+```
+cd ~/QIOS
+bash sync-upstream.sh          # pulls the latest LightTouchMac
+unzip -o ~/Downloads/QIOS-update-93.zip
+git add -A && git commit -m "Update 93" && git pull --rebase && git push
+```
+
+**What the sync brings to the phone**
+- **Firmware preparation no longer loads whole files into memory.** Upstream made its file streaming bounded,
+  which matters most here, where the app is the thing fighting for memory.
+- Clearer reasons when a preparation fails, instead of a generic error.
+- iPhone OS 1.x can be jailbroken during preparation.
+- A fix to the iPhone 5's identity.
+
+**Why this update is needed alongside it**
+
+The port patches FirmwareKit so it builds for iOS at all — the Mac version runs external tools that don't exist
+here. Upstream added a new component, which moved the lines that patch attached to, so it stopped applying. The
+build **doesn't fail** when that happens: it prints a warning and quietly builds without on-device firmware
+preparation. The patch is rebased onto the new upstream here.
+
+**Not included, and why:** upstream's Music, Videos and Photos import for iPhone OS 1.x and 2.x. That lives in a
+Mac-only package the phone doesn't use, and it reaches the device over the Mac's USB services, which this port
+replaced with its own in-device agent. The format-writing part is portable — roughly 300 lines — but it needs
+porting onto the existing import paths rather than syncing.
+
+## Update 92 — Never Hand Back Garbage
+
+Stacks on 91. Emulator patch 0038, so the emulator libraries rebuild.
+
+**Fixed**
+- **Monopoly and NFL 2013 were being handed their own leftover memory as an answer.** When a game asks the
+  graphics system a question the emulator doesn't recognise, it said no — and wrote nothing back. The game then
+  read whatever happened to be sitting in that variable and acted on it. Monopoly asks "how many vertex units do
+  you have?" right before starting a game, got a random number, and died. NFL 2013 does the same with a different
+  question.
+
+  Those two questions are now answered honestly, and **every** unrecognised question now gets zeros instead of
+  silence. The refusal is still written to the log by name, so nothing is hidden — the game just gets a real
+  answer instead of its own rubbish.
+
+- **A home-screen restart no longer looks like the device rebooting.** Every install restarts the device's home
+  screen, which takes the helper down with it. When it came back, one failed read was enough for the app to decide
+  the whole device had restarted and throw away everything it had learned about this session — including the
+  tracking that catches a game crashing. It now asks three times before concluding that, and says so plainly when
+  it does.
+
+**Still open:** Monopoly Here & Now's animated pieces need a 3D feature (OES matrix palette) that genuinely isn't
+implemented yet. This update may get Monopoly past the crash; it won't make the pieces animate.
+
 ## Update 91 — Caught in the Act
 
 App-side only, no emulator rebuild. Stacks on 90.

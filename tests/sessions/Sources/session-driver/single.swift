@@ -50,6 +50,9 @@ struct SingleConfig: Decodable {
     var install: Bool?
     /// Qualify the shared host gesture using generic virtual-time input; never GUI Stop.
     var hostPowerGesture: Bool?
+    /// After AFC: the cable (the helper's usbConnection) pulled until lockdown stops answering, then plugged until it
+    /// answers again, and one AFC round trip over the new link (`replug`).
+    var replug: Bool?
     /// Default migration is limited to the measured N72/5F138 shutdown gate.
     /// Explicit true/false remains available for qualification and comparison.
     func prefersHostPowerGesture(build: String?) -> Bool {
@@ -86,6 +89,10 @@ struct SingleConfig: Decodable {
     /// The base was prepared with firmwarekit create --jailbreak: Files through afc2 lists "/", reads the build's
     /// SystemVersion.plist and round-trips a file in root's home (`afc2`).
     var jailbreak: Bool?
+    /// Device paths a stopped edit's packages installed (sessions --package): afc2 must list each (packages1x.swift).
+    var packages1x: [String]?
+    /// What the packages installed, uninstalled again before the boot: afc2 must list none of it.
+    var packages1xGone: [String]?
     /// With `jailbreak`: Cydia's sources and front page from the internet, its install bc from Cydia/Telesphoreo;
     /// without, from the local repositories the web proxy serves (CydiaFixture), installing its package.
     var network: Bool?
@@ -111,6 +118,8 @@ struct SingleConfig: Decodable {
     /// libraries are read back before, after and at every later Home (`mediaImport`, `mediaCount`).
     var media: [String]?
     var mediaTools: String?
+    /// iPhone OS 1.x (firstgen.swift): the iTunesDB signed "wrong" (for another device) or "none" after the import.
+    var mediaHash: String?
     /// An app device made for the base (`--managed`: State/Devices/<uuid> under the run's state): every boot goes
     /// through the app's boot admission and builds from its record (Device.instance).
     var managed: String?
@@ -607,21 +616,32 @@ nonisolated enum WiFiProbe {
         if s.accessibility == true, generation == 1 {
             await accessibility(guest: GuestServices(agent: guestAgent))
         }
-        if let media = s.media, asks {
-            if generation == 1 {
-                await mediaCounts(d, agent: guestAgent, generation: generation, stage: "before", titles: [])
-                mediaTitles = await importMedia(
+        if let media = s.media {
+            if FirstGenLibrary.usesBinaryDatabase(iosVersion: lock?.productVersion ?? "") {
+                await firstGenMedia(
                     d,
-                    agent: guestAgent,
+                    guest: asks ? GuestServices(agent: guestAgent) : nil,
                     files: media,
-                    tools: s.mediaTools ?? "",
-                    version: lock?.productVersion ?? ""
+                    generation: generation,
+                    hash: s.mediaHash,
+                    titles: &mediaTitles
                 )
-                await mediaCounts(d, agent: guestAgent, generation: generation, stage: "after", titles: mediaTitles)
+            } else if asks {
+                if generation == 1 {
+                    await mediaCounts(d, agent: guestAgent, generation: generation, stage: "before", titles: [])
+                    mediaTitles = await importMedia(
+                        d,
+                        agent: guestAgent,
+                        files: media,
+                        tools: s.mediaTools ?? "",
+                        version: lock?.productVersion ?? ""
+                    )
+                    await mediaCounts(d, agent: guestAgent, generation: generation, stage: "after", titles: mediaTitles)
+                }
+                // Music loads (and checks) the library; on 4.x it deleted one whose signature didn't hold.
+                if !mediaTitles.isEmpty { await openMusic(d, agent: guestAgent) }
+                await mediaCounts(d, agent: guestAgent, generation: generation, stage: "music", titles: mediaTitles)
             }
-            // Music loads (and checks) the library; on 4.x it deleted one whose signature didn't hold.
-            if !mediaTitles.isEmpty { await openMusic(d, agent: guestAgent) }
-            await mediaCounts(d, agent: guestAgent, generation: generation, stage: "music", titles: mediaTitles)
         }
         if let argv = s.spawn, generation == 1, asks {
             let output: String
@@ -1090,6 +1110,8 @@ nonisolated enum WiFiProbe {
         try? FileManager.default.removeItem(at: back)
     }
 
+    if s.replug == true { await replug(d, slow: slow) }
+
     if s.jailbreak == true {  // the Files browser's own calls, as the app makes them for a jailbroken device
         var root = d.services
         root.wholeFileSystem = true
@@ -1124,9 +1146,15 @@ nonisolated enum WiFiProbe {
         } catch {
             emit("afc2", ["device": d.name, "top": top, "error": "\(error)"])
         }
-        await cydia(d, proxyCA: proxyCA, itpack: s.proxyItpack, network: s.network == true)
-        await substrate(d)
+        if (lock?.productVersion ?? "").hasPrefix("1.") {
+            await installer1x(d)  // jailbreak1x.swift: Installer.app, not Cydia
+        } else {
+            await cydia(d, proxyCA: proxyCA, itpack: s.proxyItpack, network: s.network == true)
+            await substrate(d)
+        }
     }
+    if let paths = s.packages1x { await packages1x(d, paths) }
+    if let paths = s.packages1xGone { await packages1x(d, paths, gone: true) }
     if s.install != false {
         await install(d)
         await appFiles(d, agent: agent || (a4 && offered) || lockAgent, jailbreak: s.jailbreak == true)

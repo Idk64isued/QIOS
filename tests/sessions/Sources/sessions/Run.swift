@@ -6,7 +6,9 @@ import SessionKit
 let binDirectory = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
 
 /// Every pid the drivers report starting (helpers, usbmuxds), killed if still alive when a run ends; never a lookup by name.
-func killLeftovers(_ events: Events, pidFile: URL? = nil) {
+/// A pid is killed only while it still names a process the run started (LeftoverProcess, `since` the driver's start):
+/// one that exited leaves its pid to any other process, another agent's helper among them.
+func killLeftovers(_ events: Events, since: Date, pidFile: URL? = nil) {
     var pids = Set(
         events.all.filter { ["hello", "booted", "usbmuxd", "connected", "hold"].contains($0.string("event") ?? "") }
             .compactMap { $0.int("pid") ?? $0.int("helperPid") }
@@ -14,7 +16,7 @@ func killLeftovers(_ events: Events, pidFile: URL? = nil) {
     if let pidFile, let text = try? String(contentsOf: pidFile, encoding: .utf8) {
         pids.formUnion(text.split(whereSeparator: \.isNewline).compactMap { Int($0) })
     }
-    for pid in pids where pid > 0 && kill(pid_t(pid), 0) == 0 {
+    for pid in pids where LeftoverProcess.isOurs(pid_t(pid), since: since) {
         kill(pid_t(pid), SIGKILL)
         print("  (killed leftover \(pid))")
     }
@@ -57,6 +59,8 @@ let vendorTools: URL? = vendorDirectory().flatMap { vendor in
 final class DriverProcess {
     let process = Process()
     let out: URL
+    /// Just before the driver started: no process it started is older (killLeftovers).
+    let started = Date()
 
     init(_ tool: String, _ arguments: [String], out: URL, environment: [String: String] = [:]) {
         self.out = out
@@ -119,7 +123,7 @@ func sessionDriver(_ config: [String: Any], work: URL, timeout: Double, environm
     )
     let status = d.wait(timeout + 10)
     let events = d.events
-    killLeftovers(events, pidFile: work.appendingPathComponent("pids"))
+    killLeftovers(events, since: d.started, pidFile: work.appendingPathComponent("pids"))
     for fail in events.find("fail") { print("  driver: \(fail.string("why") ?? "")") }
     return (events, status)
 }
@@ -136,7 +140,8 @@ func waitGone(_ pid: Int, _ seconds: Double) -> Double? {
     return nil
 }
 
-/// The work directory `finish` prunes to its logs when the run passes (WorkPrune): none with --keep-work.
+/// The work directory `finish` prunes to its logs when the run passes, and of its NAND copies when it fails
+/// (WorkPrune): none with --keep-work.
 nonisolated(unsafe) private var prunedWork: URL?
 /// A temporary work directory (no --work, no --keep-work), which a run that stops before it boots removes whole.
 nonisolated(unsafe) var disposableWork: URL?
@@ -165,7 +170,8 @@ func finish(_ report: Report, work: URL) -> Never {
     try? (report.lines + ["", verdict, ""]).joined(separator: "\n")
         .write(to: work.appendingPathComponent("summary.txt"), atomically: true, encoding: .utf8)
     let pruned = report.allPassed && work == prunedWork && prune(work)
-    print("\n\(pruned ? "logs" : "everything") kept in \(work.path)")
+    let dropped = !report.allPassed && work == prunedWork && dropNANDCopies(work)
+    print("\n\(pruned ? "logs" : dropped ? "everything but the NAND copies" : "everything") kept in \(work.path)")
     print(report.verdict(log: work.path))
     exit(report.allPassed ? 0 : 1)
 }
@@ -194,6 +200,20 @@ func prune(_ work: URL) -> Bool {
         print("could not prune \(work.path): \(error)")
         return false
     }
+}
+
+/// A failed run's NAND copies (WorkPrune.nandCopies) removed, the lock on a published base holding one cleared first
+/// (uchg on a directory refuses the removal of what is in it); whether any went.
+func dropNANDCopies(_ work: URL) -> Bool {
+    var dropped = false
+    for copy in WorkPrune.nandCopies(under: work) {
+        chflags(copy.deletingLastPathComponent().path, 0)
+        do {
+            try DeviceStateStorage.removeTree(copy)
+            dropped = true
+        } catch { print("could not remove \(copy.path): \(error)") }
+    }
+    return dropped
 }
 
 /// The base fields every session-driver config carries.

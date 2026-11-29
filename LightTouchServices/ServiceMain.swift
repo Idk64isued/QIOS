@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import HostRuntime
 import HostServiceWire
 
 /// stdout is exclusively the typed service protocol; logs go to stderr.
@@ -16,7 +17,23 @@ nonisolated func logEvent(_ message: String) {
             "lockdown-ddi": ltm_lockdown_ddi, "lockdown-ax": ltm_lockdown_ax
         ]
         if let name = args.first, let operation = operations[name] {
+            // a sandboxed child's grants (the files it sends), from its spawner, before it opens anything
+            let refused = SandboxExtension.consumeStandardInput().refused
+            if !refused.isEmpty { logEvent("\(name): grants refused: \(refused)") }
             exit(operation(CommandLine.argc - 1, CommandLine.unsafeArgv + 1))
+        }
+        // usbmuxd PATH ARGS…: this device's usbmuxd in this process's sandbox (USBMux): takes the spawner's grants
+        // (its usbmuxd-conf), then becomes PATH, which inherits the sandbox and the grants.
+        if args.count >= 2, args[0] == "usbmuxd" {
+            let refused = SandboxExtension.consumeStandardInput().refused
+            if !refused.isEmpty { logEvent("usbmuxd: grants refused: \(refused)") }
+            if let socketFlag = args.firstIndex(of: "-S"), socketFlag + 1 < args.count {
+                ServicesSandbox.prepareSocketFolder(forSocketPath: args[socketFlag + 1])
+            }
+            let argv = args.dropFirst().map { strdup($0) } + [nil]
+            execv(args[1], argv)
+            logEvent("usbmuxd: can't run \(args[1]): \(String(cString: strerror(errno)))")
+            exit(127)
         }
         guard args.count == 6, args[0] == "--socket", args[2] == "--udid", args[4] == "--session",
             let session = UUID(uuidString: args[5]),
@@ -27,9 +44,7 @@ nonisolated func logEvent(_ message: String) {
         // never the independently owned QEMU process.
         let parent = getppid()
         guard parent > 1 else { exit(0) }
-        let parentWatch = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
-        parentWatch.setEventHandler { exit(0) }
-        parentWatch.resume()
+        let parentWatch = watchParent(parent)
         defer { parentWatch.cancel() }
         if getppid() != parent { exit(0) }  // it went before the source was watching
         let socket = args[1]
@@ -43,10 +58,22 @@ nonisolated func logEvent(_ message: String) {
             let emit: @Sendable (HostServiceEvent.Payload) -> Void = { payload in
                 writer.send(HostServiceEvent(id: request.id, session: session, payload: payload))
             }
+            // this request's grants alone (HostServiceWorkers), given back once it is done
+            SandboxExtension.consume(request.tokens ?? [])
             do { emit(.result(try await execute(request.operation, service: service, emit: emit))) } catch {
                 emit(.failure(HostServiceFailure(error)))
             }
+            SandboxExtension.releaseAll()
         }
+    }
+
+    /// Runs on a global queue (the main thread blocks in readLine()), so keep it nonisolated to avoid a MainActor
+    /// executor check when the parent exits.
+    nonisolated private static func watchParent(_ parent: pid_t) -> any DispatchSourceProcess {
+        let source = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
+        source.setEventHandler { exit(0) }
+        source.resume()
+        return source
     }
 
     static func execute(
@@ -61,7 +88,7 @@ nonisolated func logEvent(_ message: String) {
         case .apps: return .apps(try await service.installedApps())
         case .archives: return .strings(try await service.archivedApps())
         case .freeSpace: return .integer(try await service.freeSpaceBytes())
-        case .lockdownValue(let key): return .string(try await service.lockdownValue(key))
+        case .lockdownValue(let key, let domain): return .string(try await service.lockdownValue(key, domain: domain))
         case .installReady: return .boolean(await service.installProxyReady())
         case .homeOrder: return .strings(try await service.homeScreenOrder())
         case .orientation: return .integer(Int64(try await service.interfaceOrientation()))
@@ -86,6 +113,9 @@ nonisolated func logEvent(_ message: String) {
             )
         case .sweep:
             await service.sweepStaging()
+            return .none
+        case .syncLibraryFile(let source, let remote):
+            try await service.syncLibraryFile(URL(fileURLWithPath: source), remote: remote)
             return .none
         case .remove(let path):
             await service.removeStaged(path)

@@ -54,9 +54,11 @@ rabbit hole.
 
 **iPad orientation.** Installs and boots; orientation is wrong throughout.
 
-**Monopoly — matrix palette.** Uses `glCurrentPaletteMatrixOES`, `glMatrixIndexPointerOES`,
-`glWeightPointerOES` (slots 807-810), which are unimplemented. Skinned/animated pieces will be wrong. Looked fine in
-testing, so low priority.
+**Monopoly (both) — OES_matrix_palette.** Classic asks `GL_MAX_VERTEX_UNITS_OES` and dies ~23 s into starting a
+game; Here & Now calls `glCurrentPaletteMatrixOES`, `glMatrixIndexPointerOES` and `glWeightPointerOES`, all
+unimplemented, and falls over partway through a game. Update 92 answers the query honestly, which may get past the
+crash, but the extension itself is not implemented: the animated pieces need vertex skinning done host-side
+(weighted matrices applied to positions and normals before the draw).
 
 ## Experimental, and why
 
