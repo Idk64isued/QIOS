@@ -53,6 +53,7 @@ struct DeviceSettingsView: View {
     @AppStorage("codeCacheMB") private var codeCacheMB = 512
     @AppStorage("glCapture") private var glCapture = false
     @AppStorage("pvrtcNative") private var pvrtcNative = false
+    @AppStorage("matrixPalette") private var matrixPalette = false
 
     /// Rows whose ⓘ has been tapped, by title.
     @State private var expanded: Set<String> = []
@@ -229,6 +230,9 @@ struct DeviceSettingsView: View {
                     toggle("Smaller textures", "Experimental. Halves texture memory. Next boot.",
                            detail: "Games of this era store their artwork compressed. Unpacking it, which is what normally happens, turns every piece into four bytes a pixel \u{2014} about eight times what it arrived as. That memory is most of why the phone gets hot and why things stutter.\n\nThis takes the best route your graphics mode allows. On the iPhone\u{2019}s own OpenGL ES (Settings \u{25B8} Graphics) the artwork is handed over still compressed, which saves the most by far. On the default mode, which claims to accept it and then draws it black, the artwork is unpacked as usual but kept at two bytes a pixel instead of four \u{2014} half the memory, asking nothing of the driver.\n\nIt is experimental. The half-size route can show mild banding on smooth gradients. The compressed route trusts your driver to draw the artwork exactly as the unpacker would, so a game may show wrong colours, blocky edges, or look grainy in the distance. If a game looks wrong, turn this off and reopen it. Takes effect on the next boot.",
                            isOn: $pvrtcNative)
+                    toggle("Animated characters", "Experimental. For games whose people move oddly.",
+                           detail: "Some games of this era animate characters by giving every point of a model a few bones and letting the graphics chip blend between them. No graphics system this runs on has that feature, so until now those calls were ignored and such models drew wrong \u{2014} or the game gave up and closed.\n\nWith this on the blending is done in software instead. It is experimental and it is new, so it may look wrong before it looks right.\n\nOne thing to know: Monopoly currently works *because* this is off \u{2014} it asks whether the feature exists, hears no, and uses a simpler path. Turning this on moves it onto the new code. If Monopoly stops working, turn it back off. Takes effect on the next boot.",
+                           isOn: $matrixPalette)
                     toggle("Verbose boot", "Kernel messages instead of the logo.",
                            detail: "The kernel\u{2019}s messages scroll on the device\u{2019}s screen instead of the Apple logo, so a slow or stuck boot shows where it is. Takes effect on the next boot.",
                            isOn: $verboseBoot)

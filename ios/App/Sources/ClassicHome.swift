@@ -39,6 +39,12 @@ struct CompressedTexturesRow: View {
     var body: some View { SixToggleRow(title: "Smaller Textures", isOn: $pvrtcNative) }
 }
 
+/// Settings \u{25B8} Animated Characters (OES_matrix_palette), its own row for the same reason as the two above.
+struct AnimatedCharactersRow: View {
+    @AppStorage("matrixPalette") private var matrixPalette = false
+    var body: some View { SixToggleRow(title: "Animated Characters", isOn: $matrixPalette) }
+}
+
 /// The original home screen, section for section, drawn as iOS 6's grouped tables.
 struct ClassicHome: View {
     let devices: [DeviceFolder]
@@ -107,6 +113,8 @@ struct ClassicHome: View {
                 GraphicsCaptureRow()
                 SixSeparator()
                 CompressedTexturesRow()
+                SixSeparator()
+                AnimatedCharactersRow()
                 SixSeparator()
                 SixToggleRow(title: "Diagnostics in Log", isOn: $diag)
                 SixSeparator()
@@ -225,6 +233,8 @@ struct SixHomeSettings: View {
                 SixToggleRow(title: "Graphics Capture", isOn: $glCapture)
                 SixSeparator()
                 CompressedTexturesRow()
+                SixSeparator()
+                AnimatedCharactersRow()
             }
             SixSection(header: "Code Cache", footer: "More holds more of a device\u{2019}s translated code, at the cost of memory.") {
                 SixSegments(options: [(256, "256 MB"), (512, "512 MB"), (1024, "1 GB")], selection: $codeCacheMB)

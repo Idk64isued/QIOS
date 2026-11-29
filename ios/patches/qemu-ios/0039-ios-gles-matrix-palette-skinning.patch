@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 21:10:00 -0700
+Subject: [PATCH] ios: OES_matrix_palette, blended on the CPU (experimental)
+
+Skeletal animation as ES 1.1 did it: the guest loads a bone into each
+palette slot (glCurrentPaletteMatrixOES, glLoadPaletteFromModelViewMatrixOES),
+gives every vertex a few bone indices and weights, and the hardware
+blends them. Nothing this runs on has it -- not desktop GL, not ANGLE,
+not the iPhone's own ES -- so the four entry points were dropped on the
+floor and the models drew wrong:
+
+  [gles] UNHANDLED glCurrentPaletteMatrixOES
+  [gles] UNHANDLED glMatrixIndexPointerOES
+  [gles] UNHANDLED glWeightPointerOES
+  [gles] slot 72 raised GL error 0x500 (args 0x8840)   GL_MATRIX_PALETTE_OES
+
+Both Monopolys want it (the animated pieces), and it is a whole family:
+this is how the era animated characters.
+
+gles_skin() does the blend before the draw --
+
+    p' = sum over i of  w[i] * (palette[index[i]] * p)
+
+-- normals through each bone's upper 3x3, and hands the result over as
+ordinary positions with an identity modelview, because the modelview GL
+would apply is already inside every bone. gles_unbind_arrays puts the
+matrix back. Weights are used as given: ES 1.1 does not renormalise
+them. An index outside the palette contributes nothing rather than
+reading past it. Anything that stops the blend -- a missing array, a
+type this cannot read, no scratch -- leaves the draw exactly as it was
+before this existed.
+
+Off unless IT_GLES_MATRIX_PALETTE asks for it, and the capability
+queries answer 0 while it is off. That is not caution for its own sake:
+update 92 made classic Monopoly run for seventeen minutes instead of
+twenty-three seconds precisely BECAUSE it asks whether this exists,
+hears no, and takes a simpler path. Turning this on moves that game onto
+this code, and it has to earn the trade on a real device.
+
+---
+  hw/arm/gles-host.c | 233 +++++++++++++++++++++++++++++++++++++++++++++++++++--
+  1 file changed, 226 insertions(+), 7 deletions(-)
+
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index c844759..374ea34 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -411,6 +411,31 @@ static unsigned gles_fb_w = 320, gles_fb_h = 480;   /* the iPod panel: lcd->pw/p
+  * native contexts and share groups a guest may hold: a guest can only make the
+  * host allocate this much. */
+ #define GLES_MAX_SCRATCH      GLES_MAX_TEX_BYTES
++/*
++ * OES_matrix_palette: skeletal animation as ES 1.1 did it. The guest loads a bone into each palette slot
++ * (glCurrentPaletteMatrixOES then glLoadPaletteFromModelViewMatrixOES), gives every vertex a few bone indices and
++ * weights, and the hardware blends them. No desktop GL and no ES host here has it, so the blend is done on the CPU
++ * in gles_skin() and the result handed over as ordinary positions with an identity modelview.
++ *
++ * Off unless IT_GLES_MATRIX_PALETTE asks for it. The capability queries answer 0 while it is off, and a guest that
++ * asks before using it then leaves skinning alone -- which is what makes Monopoly run today (update 92), so turning
++ * this on moves that game onto this code and it must earn the trade.
++ */
++#define GLES_MAX_PALETTE      32u
++#define GLES_MAX_VERTEX_UNITS 4u
++
++static bool gles_matrix_palette(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = getenv("IT_GLES_MATRIX_PALETTE");
++        on = v && atoi(v) ? 1 : 0;
++        if (on) fprintf(stderr, "[gles] OES_matrix_palette: skinning %u bones on the CPU\n", GLES_MAX_PALETTE);
++    }
++    return on == 1;
++}
++
+ #define GLES_MAX_CONTEXTS     256u
+ /* What the GL objects of every context may hold together, as the host stores
+  * them: texture levels (PVRTC and palettes decoded to RGBA), renderbuffers,
+@@ -745,6 +770,15 @@ typedef struct {
+     /* GL_POINT_SIZE_ARRAY_OES: per-point sizes for point sprites. Desktop GL
+      * has no such array, so the draw path emulates it (see GLES_SLOT_DRAW_ARRAYS). */
+     GLESArray pointsize;
++    /* OES_matrix_palette: per-vertex bone indices and weights, and the bones themselves. See gles_skin(). */
++    GLESArray matrixindex;
++    GLESArray weight;
++    float palette[GLES_MAX_PALETTE][16];
++    uint32_t current_palette;       /* glCurrentPaletteMatrixOES */
++    bool palette_on;                /* GL_MATRIX_PALETTE_OES */
++    bool palette_swapped;           /* the modelview is ours for the length of this draw */
++    float *skin_pos, *skin_nrm;     /* skinned copies, grown as needed */
++    size_t skin_pos_size, skin_nrm_size;
+ 
+     /* Scratch for glDrawElements' index list. */
+     uint8_t *ibuf;
+@@ -2291,14 +2325,155 @@ static void gles_draw_tex(float x, float y, float z, float w, float h)
+ #endif
+ }
+ 
++/*
++ * Pulls `count` elements of one client array across as floats, `comps` per element, into `out`.
++ *
++ * The draw path's own gles_bind_array hands its result straight to GL; skinning has to read the numbers instead,
++ * and from three arrays at once, so this is the plain fetch-and-widen without the binding.
++ */
++static bool gles_array_floats(CPUState *cpu, GLESArray *a, uint32_t first, uint32_t count,
++                              unsigned comps, float *out)
++{
++    uint32_t esz = gles_type_size(a->type) * a->size, stride;
++    uint64_t need, off;
++    const uint8_t *base;
++
++    if (!a->enabled || (!a->ptr && !a->vbo) || !esz) return false;
++    stride = a->stride ? a->stride : esz;
++    if (a->vbo) {
++        if (!gles_array_range(a->ptr, stride, esz, first, count, a->vbo->size, &off, &need)) return false;
++        base = a->vbo->data + off;
++    } else {
++        if (!gles_array_range(a->ptr, stride, esz, first, count, UINT64_C(1) << 32, &off, &need) ||
++            !gles_scratch(&a->buf, &a->buf_size, need, "skin")) {
++            return false;
++        }
++        if (gles_guest_rw(cpu, off, a->buf, need, 0) != 0) return false;
++        base = a->buf;
++    }
++    for (uint32_t i = 0; i < count; i++) {
++        const uint8_t *row = base + (size_t)stride * i;
++        for (unsigned c = 0; c < comps; c++) {
++            float v = 0.0f;
++            if (c < a->size) {
++                switch (a->type) {
++                case GL_FLOAT:         v = ((const float *)row)[c]; break;
++                case GLES_FIXED:       v = (float)((const int32_t *)row)[c] / 65536.0f; break;
++                case GL_UNSIGNED_BYTE: v = (float)((const uint8_t *)row)[c]; break;
++                case GL_BYTE:          v = (float)((const int8_t *)row)[c]; break;
++                case GL_SHORT:         v = (float)((const int16_t *)row)[c]; break;
++                default: return false;
++                }
++            }
++            out[(size_t)i * comps + c] = v;
++        }
++    }
++    return true;
++}
++
++/*
++ * The blend itself: every vertex becomes the weighted sum of itself through each bone it names.
++ *
++ *     p' = sum over i of  w[i] * (palette[index[i]] * p)
++ *
++ * Normals take the same bones through the matrix's upper 3x3 (no translation). Weights are used exactly as the
++ * guest gave them -- ES 1.1 does not renormalise them, and a model whose weights do not sum to one is asking for
++ * what that produces. An index outside the palette contributes nothing rather than reading past it.
++ *
++ * Returns false and changes nothing when any array is missing or a type is one this cannot read; the draw then
++ * goes ahead unskinned, which is what it did before this existed.
++ */
++static bool gles_skin(CPUState *cpu, uint32_t first, uint32_t count)
++{
++    unsigned units = MIN(MIN(gh.matrixindex.size, gh.weight.size), (int)GLES_MAX_VERTEX_UNITS);
++    size_t n = count;
++    float *idx, *wgt, *pos, *nrm = NULL;
++    bool do_normals = gh.normal.enabled;
++
++    if (!units || !count) return false;
++    if (!gles_scratch((void *)&gh.skin_pos, &gh.skin_pos_size, n * 3 * sizeof(float), "skin")) return false;
++    if (do_normals &&
++        !gles_scratch((void *)&gh.skin_nrm, &gh.skin_nrm_size, n * 3 * sizeof(float), "skin")) {
++        return false;
++    }
++    /* Three fetches of their own, because each needs its own live buffer while the blend runs. */
++    g_autofree float *raw = g_try_new(float, n * (3 + 2 * (size_t)units + (do_normals ? 3 : 0)));
++    if (!raw) return false;
++    pos = raw;
++    idx = raw + n * 3;
++    wgt = idx + n * units;
++    nrm = do_normals ? wgt + n * units : NULL;
++
++    if (!gles_array_floats(cpu, &gh.vertex, first, count, 3, pos)) return false;
++    if (!gles_array_floats(cpu, &gh.matrixindex, first, count, units, idx)) return false;
++    if (!gles_array_floats(cpu, &gh.weight, first, count, units, wgt)) return false;
++    if (do_normals && !gles_array_floats(cpu, &gh.normal, first, count, 3, nrm)) return false;
++
++    for (size_t v = 0; v < n; v++) {
++        float px = pos[v * 3], py = pos[v * 3 + 1], pz = pos[v * 3 + 2];
++        float ox = 0, oy = 0, oz = 0, nx = 0, ny = 0, nz = 0;
++
++        for (unsigned u = 0; u < units; u++) {
++            float w = wgt[v * units + u];
++            int b = (int)idx[v * units + u];
++            const float *m;
++
++            if (w == 0.0f || b < 0 || b >= (int)GLES_MAX_PALETTE) continue;
++            m = gh.palette[b];                  /* column-major, as GL keeps them */
++            ox += w * (m[0] * px + m[4] * py + m[8]  * pz + m[12]);
++            oy += w * (m[1] * px + m[5] * py + m[9]  * pz + m[13]);
++            oz += w * (m[2] * px + m[6] * py + m[10] * pz + m[14]);
++            if (nrm) {
++                float ax = nrm[v * 3], ay = nrm[v * 3 + 1], az = nrm[v * 3 + 2];
++                nx += w * (m[0] * ax + m[4] * ay + m[8]  * az);
++                ny += w * (m[1] * ax + m[5] * ay + m[9]  * az);
++                nz += w * (m[2] * ax + m[6] * ay + m[10] * az);
++            }
++        }
++        gh.skin_pos[v * 3] = ox; gh.skin_pos[v * 3 + 1] = oy; gh.skin_pos[v * 3 + 2] = oz;
++        if (nrm) {
++            gh.skin_nrm[v * 3] = nx; gh.skin_nrm[v * 3 + 1] = ny; gh.skin_nrm[v * 3 + 2] = nz;
++        }
++    }
++    return true;
++}
++
+ static uint32_t gles_bind_all_arrays(CPUState *cpu, uint32_t first,
+                                      uint32_t count)
+ {
+     GLESArray *arrays[] = { &gh.vertex, &gh.color, &gh.normal };
+     uint32_t bound = 0;
+     unsigned i;
++    bool skinned = false;
++
++    /*
++     * With the palette on, the positions GL sees are the blend, not the guest's, and the modelview it would be
++     * multiplied by is already inside each bone -- so that matrix becomes identity for this draw and is put back
++     * in gles_unbind_arrays. Anything that stops the blend leaves the draw exactly as it was before skinning
++     * existed.
++     */
++    gh.palette_swapped = false;
++    if (gh.palette_on && gles_matrix_palette() && gh.vertex.enabled &&
++        gh.matrixindex.enabled && gh.weight.enabled && gles_skin(cpu, first, count)) {
++        skinned = true;
++        glEnableClientState(GL_VERTEX_ARRAY);
++        glVertexPointer(3, GL_FLOAT, 0, gh.skin_pos);
++        bound |= 1u;
++        if (gh.normal.enabled) {
++            glEnableClientState(GL_NORMAL_ARRAY);
++            glNormalPointer(GL_FLOAT, 0, gh.skin_nrm);
++            bound |= 1u << 2;
++        }
++        glMatrixMode(GL_MODELVIEW);
++        glPushMatrix();
++        glLoadIdentity();
++        gh.palette_swapped = true;
++    }
+ 
+     for (i = 0; i < ARRAY_SIZE(arrays); i++) {
++        if (skinned && (arrays[i] == &gh.vertex || arrays[i] == &gh.normal)) {
++            continue;                           /* the blend already bound these */
++        }
+         if (gles_bind_array(cpu, arrays[i], first, count)) {
+             bound |= 1u << i;
+         }
+@@ -3896,6 +4071,12 @@ static void gles_unbind_arrays(uint32_t bound)
+     GLESArray *arrays[] = { &gh.vertex, &gh.color, &gh.normal };
+     unsigned i;
+ 
++    if (gh.palette_swapped) {                   /* the identity this draw ran under */
++        glMatrixMode(GL_MODELVIEW);
++        glPopMatrix();
++        gh.palette_swapped = false;
++    }
++
+     for (i = 0; i < ARRAY_SIZE(arrays); i++) {
+         if (bound & (1u << i)) {
+             glDisableClientState(arrays[i]->client_state);
+@@ -7899,11 +8080,14 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         return 0;
+ 
+     case GLES_SLOT_ENABLE:
+-        glEnable(a[0]);
+-        return 0;
+-
+     case GLES_SLOT_DISABLE:
+-        glDisable(a[0]);
++        /* GL_MATRIX_PALETTE_OES is ours: the host has no such state and would raise GL_INVALID_ENUM. */
++        if (a[0] == 0x8840) {
++            gh.palette_on = (slot == GLES_SLOT_ENABLE);
++            return 0;
++        }
++        if (slot == GLES_SLOT_ENABLE) glEnable(a[0]);
++        else glDisable(a[0]);
+         return 0;
+ 
+     case GLES_SLOT_ENABLE_CLIENT_STATE:
+@@ -7918,7 +8102,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         case GL_COLOR_ARRAY:         gh.color.enabled = on;    break;
+         case GL_NORMAL_ARRAY:        gh.normal.enabled = on;   break;
+         case GL_POINT_SIZE_ARRAY_OES: gh.pointsize.enabled = on; break;
+-        default:                     /* OES_matrix_palette's two arrays, or garbage */
++        case 0x8844: gh.matrixindex.enabled = on; break;   /* GL_MATRIX_INDEX_ARRAY_OES */
++        case 0x86AD: gh.weight.enabled = on;       break;  /* GL_WEIGHT_ARRAY_OES */
++        default:
+             if (on) gles_refuse("clientstate:0x%x", a[0]);
+             break;
+         }
+@@ -8714,7 +8900,12 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+             return gles_reject(GL_INVALID_ENUM);
+         }
+         switch (pname) {
+-        case 0x86A4: case 0x8842: v.i[0] = 0; emulated = true; break;  /* no matrix palette here */
++        case 0x86A4:                            /* MAX_VERTEX_UNITS_OES */
++            v.i[0] = gles_matrix_palette() ? (GLint)GLES_MAX_VERTEX_UNITS : 0;
++            emulated = true; break;
++        case 0x8842:                            /* MAX_PALETTE_MATRICES_OES */
++            v.i[0] = gles_matrix_palette() ? (GLint)GLES_MAX_PALETTE : 0;
++            emulated = true; break;
+         case 0x8CDF: v.i[0] = 1; emulated = true; break;               /* one colour attachment */
+         case GL_VERTEX_ARRAY: v.i[0] = gh.vertex.enabled; break;
+         case GL_COLOR_ARRAY: v.i[0] = gh.color.enabled; break;
+@@ -9875,6 +10066,32 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+         return 0;
+     }
+ 
++    /* --- OES_matrix_palette (gles_skin): the bones, and the two arrays that name them) --- */
++    case 807:                                   /* glCurrentPaletteMatrixOES(index) */
++        if (!gles_matrix_palette()) break;
++        if (a[0] >= GLES_MAX_PALETTE) return gles_reject(GL_INVALID_VALUE);
++        gh.current_palette = a[0];
++        return 0;
++
++    case 808:                                   /* glLoadPaletteFromModelViewMatrixOES() */
++        if (!gles_matrix_palette()) break;
++        glGetFloatv(GL_MODELVIEW_MATRIX, gh.palette[gh.current_palette]);
++        return 0;
++
++    case 809:                                   /* glMatrixIndexPointerOES(size, type, stride, ptr) */
++    case 810:                                   /* glWeightPointerOES(size, type, stride, ptr) */
++        if (!gles_matrix_palette()) break;
++        if (argc < 4 || a[0] < 1 || a[0] > GLES_MAX_VERTEX_UNITS) {
++            return gles_reject(GL_INVALID_VALUE);
++        }
++        {
++            GLESArray *arr = slot == 809 ? &gh.matrixindex : &gh.weight;
++            bool was = arr->enabled;
++            int64_t r = gles_set_pointer(arr, a[0], a[1], a[2], a[3]);
++            arr->enabled = was;                 /* glEnableClientState owns this, not the pointer call */
++            return r;
++        }
++
+     default:
+         {
+             int64_t r;
+@@ -10074,7 +10291,8 @@ static void gles_group_unref(GLESGroup *group)
+ 
+ static void gles_context_free(GLESHost *state)
+ {
+-    GLESArray *arrays[] = { &state->vertex, &state->color, &state->normal, &state->pointsize };
++    GLESArray *arrays[] = { &state->vertex, &state->color, &state->normal, &state->pointsize,
++                            &state->matrixindex, &state->weight };
+     for (unsigned i = 0; i < ARRAY_SIZE(arrays); i++) {
+         gles_buffer_destroy(arrays[i]->vbo);
+         g_free(arrays[i]->buf); g_free(arrays[i]->fbuf);
+@@ -10090,6 +10308,7 @@ static void gles_context_free(GLESHost *state)
+     gles_buffer_destroy(state->array_buffer);
+     gles_buffer_destroy(state->element_buffer);
+     if (state->vaos) g_hash_table_destroy(state->vaos);
++    g_free(state->skin_pos); g_free(state->skin_nrm);
+     g_free(state->ibuf); g_free(state->txbuf); g_free(state->zerobuf);
+     g_free(state->decbuf); g_free(state->readback);
+     if (state->fbo_drawable) g_hash_table_destroy(state->fbo_drawable);
+-- 
+2.43.0

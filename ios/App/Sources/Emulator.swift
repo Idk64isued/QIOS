@@ -168,6 +168,11 @@ final class Emulator: ObservableObject {
             let smaller = UserDefaults.standard.bool(forKey: "pvrtcNative")
             setenv("IT_GLES_PVRTC_NATIVE", smaller ? "1" : "0", 1)
             setenv("IT_GLES_PVRTC_16BIT", smaller ? "1" : "0", 1)
+            // Experimental: skeletal animation as ES 1.1 did it (OES_matrix_palette), blended on the CPU
+            // because no graphics system this runs on has it. Off by default: the capability query answers "none"
+            // while it is off, and Monopoly runs today precisely because it gets that answer and leaves skinning
+            // alone, so turning this on moves that game onto new code.
+            setenv("IT_GLES_MATRIX_PALETTE", UserDefaults.standard.bool(forKey: "matrixPalette") ? "1" : "0", 1)
             // The graphics fix: rectangle textures (what the iPod touch 2G composites with) drawn as plain 2D textures.
             setenv("IT_GLES_RECT2D", (UserDefaults.standard.object(forKey: "rect2d") as? Bool ?? true) ? "1" : "0", 1)
             try? FileManager.default.createDirectory(at: directory.appendingPathComponent("logs"), withIntermediateDirectories: true)

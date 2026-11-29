@@ -465,6 +465,11 @@ can't download alongside yet.
   answer. `MAX_VERTEX_UNITS_OES` (0x86A4) and `MAX_PALETTE_MATRICES_OES` (0x8842) now answer 0 (no
   OES_matrix_palette here) and `MAX_COLOR_ATTACHMENTS` (0x8CDF) answers 1; everything still unknown gets zeros,
   with the refusal logged as before. Monopoly asks 0x86A4 immediately before starting a game.
+- `patches/qemu-ios/0039`: OES_matrix_palette under `IT_GLES_MATRIX_PALETTE`. `gles_skin()` blends each vertex
+  through its bones on the CPU (`p' = sum w[i] * palette[index[i]] * p`, normals through the upper 3x3) and binds
+  the result with an identity modelview, which `gles_unbind_arrays` restores. Weights are not renormalised (ES 1.1
+  does not); an out-of-range index contributes nothing; any failure leaves the draw unskinned. The capability
+  queries answer 0 while it is off, which is what classic Monopoly depends on since update 92.
 - `guest-helper/lt-locate.S`: sets the device's location through CoreLocation's `CLSimulationManager` (as Xcode's
   DTSimulateLocation does), for boards without a GPS receiver on iOS 5+. The one helper `build.py` signs: an ad-hoc
   `ldid -S`-style signature carrying `com.apple.locationd.simulation`, which locationd requires. Its strings sit at

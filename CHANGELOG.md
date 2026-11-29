@@ -3,6 +3,26 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Update 95 — Bones
+
+Stacks on 94. Emulator patch 0039, so the emulator libraries rebuild.
+
+**Added**
+- **Settings ▸ Animated characters (experimental, off by default).**
+
+  Games of this era animate people and creatures by giving every point of a model a few "bones" and letting the
+  graphics chip blend between them. Nothing this emulator runs on has that feature, so those calls were being
+  ignored — models drew wrong, or the game gave up and closed. Both Monopolys want it; so do a lot of games with
+  characters in them.
+
+  The blending is now done in software instead, before each frame is drawn.
+
+  **Read this before turning it on.** Classic Monopoly works right now *because* this is off: it asks whether the
+  feature exists, hears no, and takes a simpler path — that's what took it from dying at 23 seconds to running for
+  17 minutes. Switching this on moves it onto brand-new code. If Monopoly stops working, switch it back off.
+
+  It's in Settings ▸ Advanced and in the classic settings list.
+
 ## Update 94 — Making the Sync Build
 
 Update 93's sync broke the build. This fixes it. Push this before anything else.
