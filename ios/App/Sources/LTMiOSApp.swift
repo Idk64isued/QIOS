@@ -1078,6 +1078,19 @@ struct EmulatorScreen: View {
         .onChange(of: controls.guestWantsShutdown) { confirmed in
             if confirmed { toast = "The device has shut itself down. Save & quit, or shut the emulator down." }
         }
+        // A device showing "Connect to iTunes" is doing nothing and cannot be used, so there is nothing to lose by
+        // restarting it, and the flag that causes it is only read at boot. Say what happened, since otherwise the
+        // screen would simply change and look like a glitch.
+        .onReceive(NotificationCenter.default.publisher(for: GuestAgent.brickFlagCleared)) { _ in
+            let said = "This device was still marked as bricked, which is what \u{201C}Connect to iTunes\u{201D} "
+                + "means. Fixed \u{2014} restarting it now."
+            toast = said
+            controls.restartDevice()
+            Task {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                if toast == said { toast = "" }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: GuestAgent.crashNotification)) { note in
             guard let message = note.object as? String else { return }
             toast = message

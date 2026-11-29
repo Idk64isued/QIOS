@@ -100,26 +100,62 @@ def seg(name, vmaddr, vmsize, fileoff, filesize, prot, sections=b"", nsects=0):
                        filesize, prot, prot, nsects, 0) + sections
 
 
-def macho(code):
+def macho(code, identifier=None):
+    """A static executable. Signed when `identifier` is given, which it always is now.
+
+    This used to carry no signature, on the belief written at the top of this file: that iPhone OS 2 and 3 run
+    unsigned code because every prepared device boots with cs_enforcement_disable=1. That is true of 3, and of
+    everything later, but not of 2 -- its kernel is older than that boot argument and checks the signature of every
+    executable page regardless, so an unsigned program is killed the moment it is run (SIGKILL, which the agent
+    reports as exit 137). qemu-ios knows this and signs its own agent for the same reason: see contrib/it-agent,
+    "2.x enforces executable-page signatures even where later kernels accept cs_enforcement_disable".
+
+    So lt-mkdirs could never run on iPhone OS 2, and nothing that needs a folder made -- installing an app, adding
+    a song -- could work there. The signature is ad-hoc and carries no entitlements: nothing vouches for it, which
+    is all the agent's own has, and all that is wanted. A signed program is accepted wherever an unsigned one was.
+
+        __PAGEZERO 0      __TEXT 0x1000 (header, load commands, code, padded to the page the signature covers)
+        __LINKEDIT 0x2000 (the signature)
+    """
+    sign = identifier is not None
     header_size = 28
     pagezero = 56
     text_cmd = 56 + 68
+    linkedit_cmd = 56 if sign else 0
     thread = 16 + 4 * ARM_THREAD_STATE_COUNT
-    code_off = header_size + pagezero + text_cmd + thread
+    sig_cmd = 16 if sign else 0
+    code_off = header_size + pagezero + text_cmd + linkedit_cmd + thread + sig_cmd
     assert code_off % 4 == 0
     total = code_off + len(code)
     entry = BASE + code_off
+    assert total <= PAGE, "the helper no longer fits the one page its signature covers"
+    # The signature sits after a whole page of __TEXT, so the CodeDirectory covers exactly that page.
+    sig_off, ents = PAGE, entitlements_plist([])
+    sig_len = signature_size(sig_off, identifier, ents) if sign else 0
     section = struct.pack("<16s16sIIIIIIIII", b"__text", b"__TEXT", entry, len(code), code_off, 2, 0, 0,
                           0x80000400, 0, 0)
     cmds = seg("__PAGEZERO", 0, BASE, 0, 0, 0)
-    cmds += seg("__TEXT", BASE, BASE, 0, total, 5, section, 1)
+    cmds += seg("__TEXT", BASE, BASE, 0, PAGE if sign else total, 5, section, 1)
+    if sign:
+        cmds += seg("__LINKEDIT", BASE + PAGE, PAGE, sig_off, sig_len, 1)
     regs = [0] * 13 + [0, 0, entry, 0x10]  # r0-r12, sp (the kernel sets it), lr, pc, cpsr (user mode, ARM state)
     cmds += struct.pack("<IIII", LC_UNIXTHREAD, thread, ARM_THREAD_STATE, ARM_THREAD_STATE_COUNT)
     cmds += struct.pack("<17I", *regs)
-    header = struct.pack("<IiiIIII", MH_MAGIC, CPU_TYPE_ARM, CPU_SUBTYPE_ARM_V6, MH_EXECUTE, 3, len(cmds), MH_NOUNDEFS)
+    if sign:
+        cmds += struct.pack("<IIII", LC_CODE_SIGNATURE, 16, sig_off, sig_len)
+    ncmds = 5 if sign else 3
+    header = struct.pack("<IiiIIII", MH_MAGIC, CPU_TYPE_ARM, CPU_SUBTYPE_ARM_V6, MH_EXECUTE, ncmds, len(cmds),
+                         MH_NOUNDEFS)
     blob = header + cmds + code
-    assert len(blob) == total and total <= BASE
-    return blob, entry
+    assert len(blob) == total
+    if not sign:
+        assert total <= BASE
+        return blob, entry
+    blob += b"\0" * (sig_off - len(blob))
+    assert len(blob) == sig_off
+    signature = code_signature(blob, identifier, ents)
+    assert len(signature) == sig_len
+    return blob + signature, entry
 
 
 def lc_str(cmd, fixed, text):
@@ -291,7 +327,7 @@ def main():
             ents = entitlements_plist(ENTITLED[source]) if source in ENTITLED else None
             blob, _ = macho_dyld(text_bytes(source), DYLD_HELPERS[source], ents, source[:-2])
         else:
-            blob, _ = macho(text_bytes(source))
+            blob, _ = macho(text_bytes(source), source[:-2])
         out = os.path.join(SOURCES, swift_name)
         if "--check" in sys.argv:
             if not os.path.exists(out) or embedded(out) != blob:

@@ -53,13 +53,6 @@ the drawable) was aimed at its earlier black-after-rotation bug.
 (binary slices, MinimumOSVersion, UIRequiredDeviceCapabilities) that have not been read yet. Deferred: likely a
 rabbit hole.
 
-**iPhone OS 2 on a stock device cannot install apps or add music.** Making a folder needs `lt-mkdirs`, because a
-stock image has no tool for it, and iPhone OS 2 kills it the moment it runs (exit 137, SIGKILL) -- that kernel
-predates `cs_enforcement_disable` and `amfi_allow_any_signature`, so an unsigned program does not run there at all.
-A jailbroken device is served from DP 4 by using its own `mkdir`; a stock one needs the helper baked into the
-firmware at preparation, the way the agent already is (FirmwareKit's SideloadTools puts the agent in; lt-mkdirs
-would go beside it). That also means re-preparing any device that wants it.
-
 **Goat Simulator Z — free play mode does not start.** Needs a log.
 
 **iPad — the device can't report which way it is facing.** The sideways picture is fixed (update 98); this is the

@@ -178,6 +178,13 @@ final class GuestAgent: ObservableObject {
 
     /// Where lockdownd keeps the handful of persistent booleans it owns, the brick flag among them.
     private static let dataArk = "/var/root/Library/Lockdown/data_ark.plist"
+    /// Posted when the brick flag has just been cleared, so the device can be restarted and the person told why:
+    /// it only takes effect on the next boot, and a device still showing "Connect to iTunes" has nothing to lose.
+    static let brickFlagCleared = Notification.Name("LightTouchBrickFlagCleared")
+    /// Done at most once a session. The repair loop comes round every few seconds, and if the write were ever not
+    /// to stick -- lockdownd owns that file and could write its own copy back -- clearing it again would restart
+    /// the device again, forever. Once is enough to find out whether it worked.
+    private var brickFlagHandled = false
 
     /// Clears the flag that makes a device sit on "Connect to iTunes" forever, and says whether it changed anything.
     ///
@@ -190,6 +197,7 @@ final class GuestAgent: ObservableObject {
     /// Everything else in the dictionary is lockdownd's and is written back untouched: the device's name, its
     /// locale, its activation state. Only the one boolean changes.
     func clearBrickState() async -> Bool {
+        if brickFlagHandled { return false }
         guard let data = await getFile(Self.dataArk) else {
             log("Brick flag: couldn\u{2019}t read \(Self.dataArk)")
             return false
@@ -198,7 +206,11 @@ final class GuestAgent: ObservableObject {
             log("Brick flag: \(Self.dataArk) isn\u{2019}t a dictionary")
             return false
         }
-        guard (ark["-BrickState"] as? Bool) == true else { return false }
+        guard (ark["-BrickState"] as? Bool) == true else {
+            brickFlagHandled = true   // nothing to do on this device; stop reading the file every few seconds
+            return false
+        }
+        brickFlagHandled = true
         ark["-BrickState"] = false
         guard let out = try? PropertyListSerialization.data(fromPropertyList: ark, format: .binary, options: 0) else {
             return false
@@ -209,7 +221,8 @@ final class GuestAgent: ObservableObject {
         }
         _ = await chown(uid: 0, gid: 0, path: Self.dataArk)
         log("Brick flag cleared: this device said \u{201C}Connect to iTunes\u{201D} because it was still marked "
-            + "bricked. Restart it and it will come up normally.")
+            + "bricked. Restarting it: the flag is only read at boot.")
+        NotificationCenter.default.post(name: Self.brickFlagCleared, object: nil)
         return true
     }
 

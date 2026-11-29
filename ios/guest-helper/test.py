@@ -27,11 +27,25 @@ blob = load("GuestHelperBinary.swift")
 unpack_blob = load("GuestUnpackBinary.swift")
 
 
+def unixthread_pc(image):
+    """The entry point, found by walking the load commands rather than counting bytes to them: the static helpers
+    gained a __LINKEDIT segment when they started carrying a code signature (iPhone OS 2 requires one), which moved
+    LC_UNIXTHREAD along and silently invalidated a fixed offset."""
+    ncmds = struct.unpack_from("<I", image, 16)[0]
+    at = 28
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", image, at)
+        if cmd == 0x5:                                  # LC_UNIXTHREAD: flavour, count, then r0-r12, sp, lr, pc
+            return struct.unpack_from("<I", image, at + 16 + 15 * 4)[0]
+        at += size
+    raise AssertionError("no LC_UNIXTHREAD")
+
+
 def run(args):
     uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
-    uc.mem_map(0x1000, 0x1000)
+    uc.mem_map(0x1000, 0x2000)   # __TEXT, and the __LINKEDIT holding the signature
     uc.mem_write(0x1000, blob)                      # __TEXT: fileoff 0 at vmaddr 0x1000
-    entry = struct.unpack_from("<I", blob, 28 + 56 + 124 + 16 + 15 * 4)[0]
+    entry = unixthread_pc(blob)
     stack, strings = 0x80000, 0x90000
     uc.mem_map(stack - 0x10000, 0x30000)              # the stack page and the argument strings above it
     ptrs, at = [], strings
@@ -111,9 +125,9 @@ def pack(items):
 
 def run_unpack(args, archive, short_reads=False, fail_open=None):
     uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
-    uc.mem_map(0x1000, 0x1000)
+    uc.mem_map(0x1000, 0x2000)   # __TEXT, and the __LINKEDIT holding the signature
     uc.mem_write(0x1000, unpack_blob)
-    entry = struct.unpack_from("<I", unpack_blob, 28 + 56 + 124 + 16 + 15 * 4)[0]
+    entry = unixthread_pc(unpack_blob)
     stack, strings = 0x80000, 0x90000
     uc.mem_map(stack - 0x10000, 0x30000)
     ptrs, at = [], strings

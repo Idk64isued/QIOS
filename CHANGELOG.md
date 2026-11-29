@@ -3,6 +3,34 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 5
+
+**Fixed**
+- **iPhone OS 2 can install apps and add music on a stock device, with no jailbreak.** DP 4 got a jailbroken one
+  working by using its own `mkdir`; this is the real fix, and it turned out to be a wrong belief written in our own
+  build script. It said iPhone OS 2 and 3 run unsigned code because every prepared device boots with
+  `cs_enforcement_disable=1`. That is true of 3 and everything after, and not of 2: its kernel is older than that
+  boot argument and checks the signature of every executable page regardless. qemu-ios has always known this and
+  signs its own agent for exactly that reason -- which is why the agent runs on that device while our helper was
+  killed the instant it started.
+
+  The helpers now carry an ad-hoc code signature, the same kind the agent has and made by the signing code already
+  in the build script. A signed program is accepted wherever an unsigned one was, so nothing else changes. The two
+  dynamically linked helpers came out byte-for-byte identical to the shipped ones, which is how we know only the
+  signature moved; all 43 of the helper tests still pass, running the real code under an ARM emulator.
+
+**Changed**
+- **A device stuck on "Connect to iTunes" now fixes itself and says so.** The brick flag has been cleared since
+  DP 2, but only the log said so, and the flag is read at boot -- so the screen stayed exactly as it was and the
+  fix looked like it had not worked. A device showing that screen is doing nothing and cannot be used, so there is
+  nothing to lose by restarting it: the app now clears the flag, says on screen what was wrong, and restarts the
+  device itself. It is done at most once in a session, so a write that somehow did not stick cannot turn into a
+  device that restarts for ever.
+
+  This is instead of seeding the flag during preparation, which would spare a freshly prepared device even that
+  one restart. It would do nothing for a device already made -- yours included -- and one automatic restart with
+  an explanation is a small price for covering both.
+
 ## Halcyon DP 4
 
 **Fixed**
