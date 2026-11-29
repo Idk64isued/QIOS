@@ -102,3 +102,23 @@ index 9471416..e7ba53c 100644
      }
 +#endif
  }
+diff --git a/Packages/HostRuntime/Sources/HostRuntime/ServicesSandbox.swift b/Packages/HostRuntime/Sources/HostRuntime/ServicesSandbox.swift
+--- a/Packages/HostRuntime/Sources/HostRuntime/ServicesSandbox.swift
++++ b/Packages/HostRuntime/Sources/HostRuntime/ServicesSandbox.swift
+@@ -18,6 +18,11 @@
+ 
+ import Foundation
+ 
++// LightTouchServices is a Mac-only helper process: the port talks to the guest through its own in-device agent
++// instead, so none of this exists on iOS -- and the sandbox pieces it reaches for (HelperSandbox.realHome,
++// .isSandboxed, SandboxExtension) are themselves macOS-only here.
++#if os(macOS)
++
+ public nonisolated enum ServicesSandbox {
+     /// The services' app group (Configuration/LightTouchServices-Sandbox.entitlements); the app is in it too.
+     public static let group = "SM75355Y6R.ltm.services"
+@@ -84,3 +89,4 @@
+         return ((try? JSONEncoder().encode(tokens)) ?? Data(), refused)
+     }
+ }
++#endif

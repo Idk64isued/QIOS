@@ -204,7 +204,9 @@ edit(
             h.update(data: chunk)
             count?(chunk.count)
         }""",
-    marker="let next = try autoreleasepool { try f.read(upToCount: 1 << 22) }",
+    # Upstream rewrote digest() to read into one reusable buffer, which bounds the memory this edit existed to
+    # bound (and does it better). Either form is fine; neither needs patching.
+    marker="var buffer = [UInt8](repeating: 0, count: 1 << 22)",
 )
 
 # N72NAND.write: streams the 7 GB system volume into the NAND store (the step that died on the phone).
@@ -304,7 +306,8 @@ edit(
                 guard let chunk = next, !chunk.isEmpty else { break }
                 try body(chunk)
             }""",
-    marker="let next = try autoreleasepool { try h.read(upToCount: 1 << 22) }",
+    # Upstream added the autoreleasepool here itself, in the same shape.
+    marker="let done: Bool = try autoreleasepool {",
 )
 
 # Cydia uses /usr/bin/tar for two listings (member paths; set-uid/set-gid files). iOS has no tar binary. Route both
@@ -365,6 +368,40 @@ public enum RARSource {
         print("  patched: RARSource.swift")
 else:
     print("  no RARSource.swift in this tree (nothing to do)")
+
+# --- iPhone OS 1.x packages: these can be RARs too, and Unrar is not in the iOS build ---
+#
+# Added upstream after this script was written, which is how it got here: the build does not fail when a new file
+# imports something iOS does not have, it fails much later with "Unable to resolve module dependency: 'Unrar'" from
+# the middle of an unrelated target. The import is guarded and the one branch that uses it refuses instead.
+pkg1x = ROOT / "Sources/FirmwareKit/SystemEdits/Package1x.swift"
+if pkg1x.exists():
+    text = pkg1x.read_text()
+    rar_open = '        if head.starts(with: Array("Rar!".utf8)) {\n'
+    rar_close = "                try add(name, .file(data, mode: 0o644))\n            }\n            return out\n        }\n"
+    if "#if canImport(Unrar)" in text:
+        print("  already patched: Package1x.swift")
+    elif "import Unrar\n" not in text:
+        problems.append("Package1x.swift: no `import Unrar`")
+    elif text.count(rar_open) != 1 or text.count(rar_close) != 1:
+        problems.append("Package1x.swift: its RAR branch moved; find `Rar!` and guard that branch")
+    else:
+        text = text.replace("import Unrar\n", "#if canImport(Unrar)\nimport Unrar\n#endif\n", 1)
+        text = text.replace(rar_open, "#if canImport(Unrar)\n" + rar_open, 1)
+        text = text.replace(
+            rar_close,
+            rar_close
+            + "#else\n"
+            + '        if head.starts(with: Array("Rar!".utf8)) {\n'
+            + '            throw refused("a RAR package cannot be read on iOS")\n'
+            + "        }\n"
+            + "#endif\n",
+            1,
+        )
+        pkg1x.write_text(text)
+        print("  patched: Package1x.swift")
+else:
+    print("  no Package1x.swift in this tree (nothing to do)")
 
 # --- Keyboards: the Mac's input sources come from Carbon ---
 edit("Sources/FirmwareKit/SystemEdits/Keyboards.swift", "import Carbon\n", "#if canImport(Carbon)\nimport Carbon\n#endif\n",

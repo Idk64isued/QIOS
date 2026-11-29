@@ -3,36 +3,35 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
-## Update 93 — Catching Up With Upstream
+## Update 94 — Making the Sync Build
 
-**Do these two things in the same commit.** This update only works after the upstream sync, and the sync only works
-with this update. Either one alone breaks on-device firmware preparation.
+Update 93's sync broke the build. This fixes it. Push this before anything else.
+
+Upstream added files that use Mac-only machinery, and the port's adapter didn't know about them:
+
+- **`ServicesSandbox.swift`** is new, and it reaches for sandbox pieces the port removes on iOS. HostRuntime stopped
+  building, and because everything depends on it, the app and the preparer went down with it. It's Mac-only code —
+  the port talks to the device through its own in-device agent instead — so it's excluded on iOS now.
+- **`Package1x.swift`** is new and reads RAR archives, which the iOS build doesn't include. RAR packages are now
+  refused on the phone instead of failing the build.
+
+Two other adjustments **turned out to be unnecessary**: upstream has since bounded that file streaming itself, in
+the same shape, and better in one case. The adapter now recognises upstream's own version instead of trying to
+apply a fix that's already there.
+
+Also removed `ios/patches/0002-firmwarekit-ios.patch`, which nothing has referenced for some time — the real work
+is `ios/scripts/patch-firmwarekit.py`.
+
+**Two things the sync quietly took with it, restored here:**
+- **`sync-upstream.sh` and `import.sh` deleted themselves.** The script removes everything that isn't on its keep
+  list, and it isn't on its own keep list. Without this you couldn't sync again.
+- **The front page lost its Halcyon name, logo and tagline**, and went back to an older version. Restored.
+
+Delete `ios/patches/0002-firmwarekit-ios.patch` by hand after unzipping — a zip can add files but not remove them:
 
 ```
-cd ~/QIOS
-bash sync-upstream.sh          # pulls the latest LightTouchMac
-unzip -o ~/Downloads/QIOS-update-93.zip
-git add -A && git commit -m "Update 93" && git pull --rebase && git push
+git rm ios/patches/0002-firmwarekit-ios.patch
 ```
-
-**What the sync brings to the phone**
-- **Firmware preparation no longer loads whole files into memory.** Upstream made its file streaming bounded,
-  which matters most here, where the app is the thing fighting for memory.
-- Clearer reasons when a preparation fails, instead of a generic error.
-- iPhone OS 1.x can be jailbroken during preparation.
-- A fix to the iPhone 5's identity.
-
-**Why this update is needed alongside it**
-
-The port patches FirmwareKit so it builds for iOS at all — the Mac version runs external tools that don't exist
-here. Upstream added a new component, which moved the lines that patch attached to, so it stopped applying. The
-build **doesn't fail** when that happens: it prints a warning and quietly builds without on-device firmware
-preparation. The patch is rebased onto the new upstream here.
-
-**Not included, and why:** upstream's Music, Videos and Photos import for iPhone OS 1.x and 2.x. That lives in a
-Mac-only package the phone doesn't use, and it reaches the device over the Mac's USB services, which this port
-replaced with its own in-device agent. The format-writing part is portable — roughly 300 lines — but it needs
-porting onto the existing import paths rather than syncing.
 
 ## Update 92 — Never Hand Back Garbage
 
