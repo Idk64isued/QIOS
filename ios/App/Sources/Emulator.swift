@@ -231,6 +231,7 @@ final class Emulator: ObservableObject {
                     let status = await ga.status
                     if status == .alive {
                         await ga.checkShellCapabilities()
+                        _ = await ga.clearBrickState()
                         await ga.fixWebProxy()
                         await ga.revertGLFrontEnd()
                         await ga.reportAppListOncePerBoot()

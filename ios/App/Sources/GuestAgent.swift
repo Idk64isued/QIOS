@@ -162,6 +162,45 @@ final class GuestAgent: ObservableObject {
         await claimBootIfFresh()
     }
 
+    // MARK: - Connect to iTunes
+
+    /// Where lockdownd keeps the handful of persistent booleans it owns, the brick flag among them.
+    private static let dataArk = "/var/root/Library/Lockdown/data_ark.plist"
+
+    /// Clears the flag that makes a device sit on "Connect to iTunes" forever, and says whether it changed anything.
+    ///
+    /// `-BrickState` is not activation: a device can be `Activated` and still be bricked, and this one was. Every
+    /// iPod touch leaves the factory bricked and is cleared by the first iTunes handshake over USB. The 1G's recipe
+    /// seeds the flag false by hand because that board has no USB at all; the 2G's does not, because the 2G *has*
+    /// USB -- and on a phone there is no iTunes at the other end of it, so the flag is never cleared and the device
+    /// is unusable. Writing the same false the 1G is given is the same fix, applied a little later.
+    ///
+    /// Everything else in the dictionary is lockdownd's and is written back untouched: the device's name, its
+    /// locale, its activation state. Only the one boolean changes.
+    func clearBrickState() async -> Bool {
+        guard let data = await getFile(Self.dataArk) else {
+            log("Brick flag: couldn\u{2019}t read \(Self.dataArk)")
+            return false
+        }
+        guard var ark = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            log("Brick flag: \(Self.dataArk) isn\u{2019}t a dictionary")
+            return false
+        }
+        guard (ark["-BrickState"] as? Bool) == true else { return false }
+        ark["-BrickState"] = false
+        guard let out = try? PropertyListSerialization.data(fromPropertyList: ark, format: .binary, options: 0) else {
+            return false
+        }
+        guard await putData(out, guestPath: Self.dataArk, mode: "0600") else {
+            log("Brick flag: couldn\u{2019}t write \(Self.dataArk). \(lastLog)")
+            return false
+        }
+        _ = await chown(uid: 0, gid: 0, path: Self.dataArk)
+        log("Brick flag cleared: this device said \u{201C}Connect to iTunes\u{201D} because it was still marked "
+            + "bricked. Restart it and it will come up normally.")
+        return true
+    }
+
     /// A file in the guest's /tmp, which a reboot clears.
     private static let bootMarker = "/tmp/.ltm-boot"
     /// Whether this session has decided, without being able to ask /tmp, that it has seen the agent.

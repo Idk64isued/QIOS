@@ -3,6 +3,26 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 2
+
+**Fixed**
+- **iPhone OS 2 no longer stops at "Connect to iTunes".** That screen is the brick flag, which is not the same
+  thing as activation -- the device that showed it was `Activated` the whole time and still bricked. Every iPod
+  touch leaves the factory bricked, and the first iTunes handshake over USB is what clears it. The 1G's recipe
+  writes the flag false by hand because that board has no USB; the 2G's does not, because the 2G has USB -- and on
+  a phone there is no iTunes at the other end of it, so nothing ever cleared it. The app now clears it itself, the
+  same false the 1G is given, with everything else lockdownd keeps in that file written back untouched.
+  **Restart the device once after this runs** and it comes up to the Home screen.
+
+**Still to come**
+- **iOS 7 is sluggish, and the reason is storage, not graphics.** A quarter of its time goes on reading from the
+  emulated flash, and the read cache that makes this quick does not cover the iPhone 4, the iPad or the iPod touch
+  4G at all: their reads go straight to disk through a different route, so the same pages are read again forever.
+  Every read stops the whole emulated phone until it finishes. The fix is to give that route the memory the others
+  already have, and it would help iOS 4, 5, 6 and 7 on every one of those devices.
+- **Music on iPhone OS 1**, by writing it into the device's storage while it is switched off. iPhone OS 2 needs
+  none of that -- its agent answers and can take files directly, so music there works the ordinary way.
+
 ## Halcyon DP 1
 
 The first developer preview. From here until 1.0, every push is a DP: fixes and additions gathered together, to be
