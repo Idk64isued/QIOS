@@ -1103,16 +1103,58 @@ extension GuestAgent {
         return true
     }
 
-    /// Puts lt-mkdirs into the guest once per session.
-    func ensureHelper() async throws {
-        if helperReady { return }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("lt-mkdirs")
-        try GuestHelperBinary.data.write(to: tmp)
+    /// The writable volume, for a helper whose usual home will not take it: iOS 7 mounts the system volume
+    /// read-only, and nothing about these programs depends on living in /usr/local/bin.
+    static let writableHelperDirectory = "/var/tmp"
+
+    /// Puts one helper into the guest and says where it landed, or nil if nowhere would take it.
+    func placeHelper(_ data: Data, named name: String, preferred: String) async -> String? {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        guard (try? data.write(to: tmp)) != nil else { return nil }
         defer { try? FileManager.default.removeItem(at: tmp) }
-        guard await putFile(localURL: tmp, guestPath: GuestHelperBinary.guestPath, mode: "0755") else {
-            throw InstallFailure(message: "Could not put the install helper into the device. \(lastLog)")
+        if await putFile(localURL: tmp, guestPath: preferred, mode: "0755") { return preferred }
+        let elsewhere = Self.writableHelperDirectory + "/" + name
+        guard await putFile(localURL: tmp, guestPath: elsewhere, mode: "0755") else { return nil }
+        log("\(name) went to \(elsewhere): its usual place is read-only on this device")
+        return elsewhere
+    }
+
+    /// Puts lt-mkdirs into the guest once per session.
+    ///
+    /// A stock guest has no way to make a folder, which is the whole reason this helper exists. Two guests will
+    /// not have it, though, and both can manage without: iOS 7 mounts the volume it lives on read-only, so it
+    /// cannot be written at all, and iPhone OS 2 kills it the moment it runs. Both of those devices are
+    /// jailbroken in practice, and a jailbroken guest has a real `mkdir` -- so rather than fail the install, note
+    /// that the helper is unusable and let runHelper use the device's own tools.
+    func ensureHelper() async throws {
+        if helperReady || helperUnusable { return }
+        if let landed = await placeHelper(GuestHelperBinary.data, named: "lt-mkdirs",
+                                          preferred: GuestHelperBinary.guestPath) {
+            helperPath = landed
+            helperReady = true
+            return
         }
-        helperReady = true
+        if hasShell {
+            helperUnusable = true
+            log("The install helper couldn\u{2019}t be written, so the device\u{2019}s own mkdir will be used: \(lastLog)")
+            return
+        }
+        throw InstallFailure(message: "Could not put the install helper into the device. \(lastLog)")
+    }
+
+    /// Makes the folders and sets the owner with the guest's own tools, for the devices lt-mkdirs cannot serve.
+    ///
+    /// `mkdir -p` makes what is missing and refuses, harmlessly, the paths that are already files -- its result is
+    /// deliberately ignored, because the owner is what actually matters and that goes through the agent's own
+    /// chown, which needs nothing installed in the guest at all.
+    private func makeWithGuestTools(uid: Int, gid: Int, paths: [String]) async -> Bool {
+        _ = await spawn(argv: ["/bin/mkdir", "-p"] + paths)
+        var all = true
+        for path in paths {
+            let owned = await chown(uid: uid, gid: gid, path: path)
+            if !owned { all = false }
+        }
+        return all
     }
 
     /// lt-mkdirs UID GID PATH..., in batches the agent takes: its spawn holds at most 64 arguments (agent-ops.h
@@ -1122,16 +1164,37 @@ extension GuestAgent {
         var bytes = 0
         func flush() async throws {
             guard !batch.isEmpty else { return }
-            guard let r = await run([GuestHelperBinary.guestPath, String(uid), String(gid)] + batch, timeout: 60) else {
-                throw InstallFailure(message: "The device couldn\u{2019}t \(what): the helper didn\u{2019}t answer.")
+            // The helper could not be put there at all (iOS 7's read-only volume): go straight to the guest's own.
+            if helperUnusable {
+                guard await makeWithGuestTools(uid: uid, gid: gid, paths: batch) else {
+                    throw InstallFailure(message: "The device couldn\u{2019}t \(what).")
+                }
+                batch.removeAll()
+                bytes = 0
+                return
             }
-            guard r.status == 0 else {
-                let reason = r.status < 0 ? String(cString: strerror(Int32(-r.status))) : "exit \(r.status)"
-                log("lt-mkdirs failed: \(reason)")
-                throw InstallFailure(message: "The device couldn\u{2019}t \(what) (\(reason)).")
+            let r = await run([helperPath, String(uid), String(gid)] + batch, timeout: 60)
+            if let r, r.status == 0 {
+                batch.removeAll()
+                bytes = 0
+                return
             }
-            batch.removeAll()
-            bytes = 0
+            // It is there and it did not work -- iPhone OS 2 kills it outright (exit 137, SIGKILL). A jailbroken
+            // guest has a real mkdir, so use that rather than fail: the first time this happens it is remembered,
+            // so the rest of the install does not keep trying a helper this device will not run.
+            let reason = r.map { $0.status < 0 ? String(cString: strerror(Int32(-$0.status))) : "exit \($0.status)" }
+                ?? "no answer"
+            if hasShell, await makeWithGuestTools(uid: uid, gid: gid, paths: batch) {
+                if !helperUnusable {
+                    helperUnusable = true
+                    log("lt-mkdirs failed (\(reason)); using the device\u{2019}s own mkdir and chown instead")
+                }
+                batch.removeAll()
+                bytes = 0
+                return
+            }
+            log("lt-mkdirs failed: \(reason)")
+            throw InstallFailure(message: "The device couldn\u{2019}t \(what) (\(reason)).")
         }
         for path in paths {
             batch.append(path)

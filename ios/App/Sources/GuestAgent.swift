@@ -25,6 +25,14 @@ final class GuestAgent: ObservableObject {
     var guestVersion: String?
     /// lt-mkdirs is in the guest for this session.
     var helperReady = false
+    /// Set when lt-mkdirs cannot be used on this guest: it could not be written (iOS 7 mounts /usr read-only) or
+    /// it is killed the moment it runs (iPhone OS 2 does that, exit 137). Only ever set on a jailbroken guest,
+    /// which has a real mkdir and chown to use instead.
+    var helperUnusable = false
+    /// Whether the check for the guest's own tools has run at least once, so its answer is said once, not hourly.
+    private var shellChecked = false
+    /// Where lt-mkdirs actually went. Its usual place is on the system volume, which iOS 7 mounts read-only.
+    var helperPath = GuestHelperBinary.guestPath
     /// lt-unpack is in the guest (GuestInstaller.ensureUnpacker).
     var unpackReady = false
     /// lt-install is in the guest (GuestInstaller.ensureInstaller).
@@ -153,8 +161,12 @@ final class GuestAgent: ObservableObject {
             if announced { log("Agent: \(first)") }
         }
         if let opsLine = lines.first(where: { $0.hasPrefix("ops ") }) {
-            ops = opsLine.dropFirst(4).components(separatedBy: " ").filter { !$0.isEmpty }
-            log("Ops: \(ops.joined(separator: ", "))")
+            let found = opsLine.dropFirst(4).components(separatedBy: " ").filter { !$0.isEmpty }
+            // Written only when it changes. This is the longest line the agent produces and probe() runs every few
+            // seconds for the life of the session, so saying it every time filled reports with the same sentence.
+            let changed = found != ops
+            ops = found
+            if changed { log("Ops: \(ops.joined(separator: ", "))") }
         } else if version.hasPrefix("it_agent v1") {
             log("This guest has the first agent, which can only paste. Rebuild the device for app installs.")
         }
@@ -645,11 +657,17 @@ final class GuestAgent: ObservableObject {
 
         if let result = await spawn(argv: ["/bin/ls", "/bin/mkdir"]) {
             let output = String(data: result, encoding: .utf8) ?? ""
-            hasShell = output.contains("mkdir")
-            log(hasShell ? "Guest has /bin/mkdir (jailbroken)" : "No /bin/mkdir")
+            let found = output.contains("mkdir")
+            // Said when it changes, not on every pass round the repair loop: the answer is the same all session.
+            if found != hasShell || !shellChecked {
+                log(found ? "Guest has /bin/mkdir (jailbroken)" : "No /bin/mkdir")
+            }
+            hasShell = found
+            shellChecked = true
         } else {
+            if hasShell || !shellChecked { log("Could not check for shell tools") }
             hasShell = false
-            log("Could not check for shell tools")
+            shellChecked = true
         }
     }
 

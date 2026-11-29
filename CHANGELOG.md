@@ -3,6 +3,41 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 4
+
+**Fixed**
+- **iPhone OS 2 can install apps and add music again, and so can iOS 7.** Both were stopped by the same small
+  program. The app carries `lt-mkdirs` into a device because a stock guest has no way to make a folder, and every
+  install and every song needs folders made. On iPhone OS 2 it is killed the instant it runs (exit 137, which is
+  SIGKILL); on iOS 7 it cannot even be written, because the volume it lives on is mounted read-only. There was no
+  way round it in either case, so both devices simply failed.
+
+  **iOS 7** is fixed outright, jailbreak or not: the helper is perfectly good there, it simply could not be
+  written to a read-only volume, so it now goes to the writable one instead. Nothing about it depended on living
+  in `/usr/local/bin`.
+
+  **iPhone OS 2** is fixed on a jailbroken device, which has a real `mkdir` of its own to use instead. A stock
+  one is not fixed and cannot be from the app's side: that kernel predates the boot settings that let an unsigned
+  program run at all, which is why the helper is killed rather than refused. The agent itself only runs there
+  because preparation bakes it into the firmware, and that is where lt-mkdirs would have to go too. Noted in the
+  roadmap rather than bodged.
+
+  In both cases the helper is tried first and the answer remembered, so devices where it works are untouched.
+
+**Added**
+- **Zoom.** Zoom in from the device's menu, up to three times, and move the magnified screen around with three
+  fingers. For an iPad on a phone, where everything is otherwise too small to tap.
+
+  It is not a pinch, deliberately. One finger and two belong to the emulated device -- a pinch has to reach Photos,
+  Safari and Maps on *its* screen rather than zoom this app's view of it -- so the guest claims at most two touches
+  and the third was free. The 3D view already had its own pinch zoom, which is untouched: nothing there is a direct
+  touch surface. Taps still land where you touch at any magnification.
+
+**Changed**
+- **Two lines that repeated forever are now said only when they change.** The agent's list of what it can do is the
+  longest line it writes, and it was written every few seconds for the life of the session; "Guest has /bin/mkdir"
+  went the same way. Reports were carrying the same two sentences dozens of times.
+
 ## Halcyon DP 3
 
 **Fixed**

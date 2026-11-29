@@ -158,6 +158,17 @@ final class DisplayUIView: UIView {
     }
     static let turnsChanged = Notification.Name("LightTouchScreenTurns")
 
+    /// How far the picture is magnified inside the screen: 1 fits, above that it is larger than the view and can
+    /// be moved around with three fingers.
+    ///
+    /// Not a pinch. One finger and two belong to the device itself -- a pinch has to reach Photos, Safari and Maps
+    /// on the emulated screen rather than zoom this app's view of it -- so the guest claims at most two touches and
+    /// the third is free. Zoom is chosen from the menu and the view is moved with three fingers.
+    static var zoom: CGFloat = 1 {
+        didSet { if oldValue != zoom { NotificationCenter.default.post(name: turnsChanged, object: nil) } }
+    }
+    static let zoomSteps: [CGFloat] = [1, 1.25, 1.5, 2, 3]
+
     /// The quarter-turn from the panel's scan to the upright device, clockwise, owed before anything the user or
     /// the guest asks for. A panel scans out the one way it is mounted, whatever way the device is held, and the
     /// guest lays its UI out inside that. The iPad's is mounted landscape (1024x768) and its portrait SpringBoard
@@ -187,6 +198,8 @@ final class DisplayUIView: UIView {
     private var panelTurns = 0
     /// What the picture is actually drawn at, and what touches are turned back by.
     private var shownTurns: Int { ((requestedTurns + panelTurns) % 4 + 4) % 4 }
+    /// Where the magnified picture has been moved to, from the middle.
+    private var panOffset: CGPoint = .zero
     weak var keyboardBridge: UIView?
     private var link: CADisplayLink?
     private var serial: UInt64 = 0
@@ -202,6 +215,9 @@ final class DisplayUIView: UIView {
         screen = presenter?.layer ?? CALayer()
         super.init(frame: frame)
         backgroundColor = .black
+        // A magnified picture is larger than this view; without this it would spill over whatever sits around it.
+        // At the fitted size the layer matches the view exactly, so this changes nothing until it is zoomed.
+        clipsToBounds = true
         screen.contentsGravity = .resizeAspect
         applyFilter()
         layer.addSublayer(screen)
@@ -212,6 +228,12 @@ final class DisplayUIView: UIView {
         // Two fingers, so a pinch lands on the device's own screen (Photos, Safari, Maps) instead of zooming
         // this app's view of it.
         isMultipleTouchEnabled = true
+        // Which leaves the third finger free: three of them move a magnified picture around. The guest's own
+        // touches are cancelled when this takes over, and touchesCancelled lets its fingers go.
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(panned))
+        pan.minimumNumberOfTouches = 3
+        pan.maximumNumberOfTouches = 3
+        addGestureRecognizer(pan)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -253,15 +275,41 @@ final class DisplayUIView: UIView {
     /// The picture's layer: its long side along the view's when turned sideways, then turned into place. On the Metal
     /// path the layer fills the view and its drawable is sized to the view's own pixels (the render pass aspect-fits
     /// inside); the layer's own content filter only matters on the CGImage fallback.
+    /// How far the picture may be moved before its edge would come inside the view.
+    private func clampedPan(_ p: CGPoint) -> CGPoint {
+        let overX = max(0, (bounds.width * Self.zoom - bounds.width) / 2)
+        let overY = max(0, (bounds.height * Self.zoom - bounds.height) / 2)
+        return CGPoint(x: min(max(p.x, -overX), overX), y: min(max(p.y, -overY), overY))
+    }
+
+    @objc private func panned(_ gesture: UIPanGestureRecognizer) {
+        guard Self.zoom > 1 else { return }
+        let moved = gesture.translation(in: self)
+        gesture.setTranslation(.zero, in: self)
+        panOffset = clampedPan(CGPoint(x: panOffset.x + moved.x, y: panOffset.y + moved.y))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layoutScreen()
+        CATransaction.commit()
+    }
+
     private func layoutScreen() {
         let sideways = shownTurns % 2 != 0
+        let magnify = Self.zoom
         screen.bounds = CGRect(x: 0, y: 0, width: sideways ? bounds.height : bounds.width,
                                height: sideways ? bounds.width : bounds.height)
-        screen.position = CGPoint(x: bounds.midX, y: bounds.midY)
-        screen.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(shownTurns) * .pi / 2))
+        if magnify == 1 { panOffset = .zero }
+        panOffset = clampedPan(panOffset)
+        screen.position = CGPoint(x: bounds.midX + panOffset.x, y: bounds.midY + panOffset.y)
+        var shape = CGAffineTransform(rotationAngle: CGFloat(shownTurns) * .pi / 2)
+        if magnify != 1 { shape = shape.scaledBy(x: magnify, y: magnify) }
+        screen.setAffineTransform(shape)
         let scale = window?.screen.scale ?? UIScreen.main.scale
         screen.contentsScale = scale
-        metal?.targetPixels = CGSize(width: screen.bounds.width * scale, height: screen.bounds.height * scale)
+        // Drawn at the size it is shown at, so magnifying sharpens rather than stretches -- but only so far, since
+        // the drawable is real GPU memory and this phone is already holding a whole emulated one.
+        let drawn = scale * min(magnify, 2)
+        metal?.targetPixels = CGSize(width: screen.bounds.width * drawn, height: screen.bounds.height * drawn)
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -337,7 +385,8 @@ final class DisplayUIView: UIView {
     /// A point in this view, in the picture's own coordinates: turned back by the screen's turns about the centre.
     private func unturned(_ p: CGPoint) -> CGPoint {
         let a = CGFloat(shownTurns) * .pi / 2
-        let dx = p.x - bounds.midX, dy = p.y - bounds.midY
+        let dx = (p.x - bounds.midX - panOffset.x) / Self.zoom
+        let dy = (p.y - bounds.midY - panOffset.y) / Self.zoom
         let x = dx * cos(a) + dy * sin(a), y = -dx * sin(a) + dy * cos(a)
         return CGPoint(x: x + screen.bounds.width / 2, y: y + screen.bounds.height / 2)
     }
