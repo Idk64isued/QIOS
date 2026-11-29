@@ -3,6 +3,26 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Update 97 — Build Fix, and Bones Shelved
+
+App-side only. Stacks on 96, which did not build.
+
+**Fixed**
+- **The build.** One symbol was missing from the music database writer — my copy of it took the code either side of
+  a single line and left that line behind, so `defaultVersion` wasn't there. Restored, and I re-checked the copy
+  properly this time: every declaration upstream's writer has is now present.
+- **The music path set up its helper too late.** It uses a small program in the device to make folders, and never
+  put it there first. It would have built and then failed on the phone.
+
+**Changed**
+- **"Animated characters" (update 95) is shelved.** Tested on a device: with it on, Monopoly is *worse*, and no
+  other game improves. It stays off by default, where it costs nothing — update 92's answer of "no such feature"
+  is what makes Monopoly run, and that is untouched.
+
+  The roadmap now records what was checked (the blending arithmetic is right), what wasn't, and the four things to
+  look at next, in order. The missing piece is a capture of what the broken version actually draws — nobody has
+  seen it yet.
+
 ## Update 96 — Music on the Oldest Devices
 
 App-side only, no emulator rebuild. Stacks on 95.

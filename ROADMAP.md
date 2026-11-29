@@ -100,6 +100,25 @@ running. Each of those can leave a device that will not boot, which costs more t
 4. Take a backup first, and make the option reversible (keep the stock `kboot.bin` beside the patched one) so a
    failed attempt is a setting away from undone rather than a lost device.
 
+## Tried and not working: OES_matrix_palette (update 95)
+
+Implemented in patch 0039 and tested on a device: with it on, **Monopoly is worse than with it off**, and no other
+game improves. It stays off by default, where it costs nothing — update 92's answer of "no palette here" is what
+makes classic Monopoly run, and that is untouched.
+
+Do not assume the idea is wrong; the blend arithmetic was checked against hand-computed values (identity,
+translation, rotation, two bones to a midpoint, partial weights, normals ignoring translation) and is right. What
+has not been checked is everything around it. The next attempt should look at, in order:
+
+1. **What the game actually draws.** A capture with the toggle on is the missing evidence. No screenshot or log of
+   the broken output exists yet, which is why this is shelved rather than fixed.
+2. **The identity modelview.** `gles_skin` zeroes the modelview because the bones already contain it
+   (`glLoadPaletteFromModelViewMatrixOES` captures it). If a game loads bones some other way -- straight into the
+   palette without going through the modelview -- that assumption is wrong and everything lands in the wrong place.
+3. **Normals after blending.** They are not renormalised, so lit surfaces will be wrong wherever bones scale. Real
+   hardware had the same issue and apps enabled `GL_NORMALIZE`; check whether these do.
+4. **Index and weight component order**, and whether weights arrive normalised.
+
 ## Deliberately not in 1.0
 
 Each of these is a new subsystem, not a fix, and would end the release on a cliffhanger:

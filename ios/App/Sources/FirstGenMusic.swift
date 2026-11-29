@@ -79,6 +79,9 @@ enum FirstGenMusic {
     }
 
 
+    /// iTunes 7.4's database version (libgpod mk_mhbd's table).
+    public static let defaultVersion: UInt32 = 0x19
+
     /// The database, unsigned: tracks (mhsd 1), the master playlist as podcasts' list (3) and the playlists' (2).
     public static func make(
         _ tracks: [Track],
@@ -297,6 +300,8 @@ extension GuestAgent {
         }
 
         progress("Preparing \(song.title)\u{2026}")
+        // runHelper runs lt-mkdirs in the guest, which has to be there first. The 3.1+ path does this too.
+        try await ensureHelper()
         try await runHelper(uid: 501, gid: 501,
                             paths: ["/var/mobile/Media/iTunes_Control",
                                     "/var/mobile/Media/iTunes_Control/iTunes",
