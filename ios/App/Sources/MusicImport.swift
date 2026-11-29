@@ -162,8 +162,19 @@ extension GuestAgent {
     private func importSongNow(_ song: PreparedSong, progress: @escaping (String) -> Void) async throws -> String {
         let major = Int((guestVersion ?? "3").prefix { $0 != "." }) ?? 3
         let minor = Int((guestVersion ?? "3.1").split(separator: ".").dropFirst().first ?? "0") ?? 0
+        // 1.x and 2.x have no import API and no itmedia to call: their library is the binary iTunesDB, which
+        // this app writes itself (FirstGenMusic.swift). 3.0 is the gap -- past the binary database, before the
+        // API -- and still has nothing to offer.
+        if FirstGenMusic.usesBinaryDatabase(major: major) {
+            guard status == .alive, ops.contains("put") || ops.contains("putpart") else {
+                throw InstallFailure(message: "The device\u{2019}s agent isn\u{2019}t ready. Give it a minute after the Home screen appears.")
+            }
+            isInstalling = true
+            defer { isInstalling = false }
+            return try await importSongFirstGen(song, progress: progress)
+        }
         guard major > 3 || (major == 3 && minor >= 1) else {
-            throw InstallFailure(message: "Adding music needs iPhone OS 3.1 or later on the device: older ones keep their library in a database only iTunes writes.")
+            throw InstallFailure(message: "Adding music needs iPhone OS 3.1 or later on this device: 3.0 is past the old library format and before the one the newer devices use.")
         }
         guard status == .alive, ops.contains("spawn"), ops.contains("put") || ops.contains("putpart") else {
             throw InstallFailure(message: "The device\u{2019}s agent isn\u{2019}t ready. Give it a minute after the Home screen appears.")

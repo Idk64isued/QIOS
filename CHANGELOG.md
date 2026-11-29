@@ -3,6 +3,28 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Update 96 — Music on the Oldest Devices
+
+App-side only, no emulator rebuild. Stacks on 95.
+
+**Added**
+- **Music can be added to iPhone OS 1.x and 2.x.** Until now it was refused outright, and the message explained
+  why: those versions have no way for anything but iTunes to add a song. They keep their library in a single
+  binary file that iTunes wrote over the cable, and the device simply reads it.
+
+  So the app writes that file itself now. The song goes where the Music app looks for it, and the library is
+  rebuilt to include it.
+
+  This is upstream's own database writer, carried over to the phone unchanged — the same code the Mac app uses,
+  so both write the same format. What was left behind is its *reader*, which only exists to list what iTunes put
+  there and needs a library this app doesn't carry. Instead the app keeps its own small record of what it has
+  added, beside the library, and rebuilds from that. On an emulated device nothing else writes it, so the two
+  come to the same thing.
+
+**Untested.** It builds and the format code is exactly upstream's, but nothing has played a song on a 1.x device
+yet. Photos and videos are the same job and aren't done; music came first because its format writer needed no
+extra libraries.
+
 ## Update 95 — Bones
 
 Stacks on 94. Emulator patch 0039, so the emulator libraries rebuild.
