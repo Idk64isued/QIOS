@@ -3,6 +3,32 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Update 98 — The iPad Stands Up
+
+App-side only. No emulator changes, so nothing about the games moves.
+
+**Fixed**
+- **The iPad reads upright now, in every view.** Its screen is mounted sideways in the real hardware: the panel
+  scans out 1024x768 and iPhone OS lays its portrait Home screen out *inside* that, with the status bar along the
+  panel's left edge. The 3D view had always turned the picture a quarter clockwise to put that right. No other view
+  did, so the flat view, the bezel view and the immersive view all showed the iPad on its side. They now take the
+  same turn, from the frames themselves, so all four views agree. The iPods and iPhones scan upright and are
+  untouched.
+- **Taps on the iPad land where you touch.** Touches are turned back by the same amount the picture is turned by,
+  so correcting the picture corrected them in the same move.
+- **Rotate left / right and Upright mean something on an iPad.** "Upright" used to be sideways, so turning the
+  screen by hand could never reach a straight one. It can now.
+
+**Added**
+- **The first-frame line in a report says the screen's size and whether it was mounted sideways.** One line that
+  answers "why is this device turned the way it is" without needing the whole log.
+
+**Still to do on the iPad**
+- The device still can't tell the app which way *it* thinks it is facing, so the screen doesn't follow a game that
+  rotates. That is a separate thing, and it needs the device's own software: the part that asks only knows how to
+  ask iPhone OS 3.1.3, and the iPad runs 3.2. It refuses to guess rather than risk hanging the device, which is the
+  right call. Turning by hand works in the meantime.
+
 ## Update 97 — Build Fix, and Bones Shelved
 
 App-side only. Stacks on 96, which did not build.

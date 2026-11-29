@@ -108,7 +108,10 @@ enum Reports {
                     // textures are being kept compressed: each one answers a question that otherwise has to be
                     // asked, and each was added after a session was spent asking it.
                     "[runstate]", "the device is paused", "the device is running again", "memory:", "PVRTC",
-                    "auto cool", "let go of", "frame buffer"]
+                    "auto cool", "let go of", "frame buffer",
+                    // The panel's size and whether it was mounted sideways: the one line that says why a device
+                    // reads upright or turned (iPad orientation).
+                    "first guest frame"]
         var out: [String] = []
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             let l = String(line)

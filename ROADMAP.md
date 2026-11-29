@@ -29,7 +29,10 @@ do it does everywhere, and when something breaks you can tell why.
 - [ ] **Installing does not wedge the system.** Every install restarts SpringBoard, which force-closes every running
       app. Update 82 (patch 0032) gives back the GL memory those apps leave behind. Confirm before closing this.
 - [ ] **Boot is tolerable and the first screen explains itself.**
-- [ ] **iPad does not come up sideways.** Open.
+- [x] **iPad does not come up sideways.** Update 98. Its panel is mounted landscape and the guest lays its portrait
+      UI out inside that scan; only the 3D view turned the picture to match, so every other view showed it on its
+      side. All four views now take the turn from the scan itself. Rotating by hand works; the device still can't
+      report its *own* orientation on 3.2 (below).
 - [ ] **The test set genuinely works**, not just "draws something": Where's My Water, Need for Speed, Super Monkey
       Ball, Crash Team Racing, Wipeout 1 and 2, Minecraft PE.
 - [ ] **The iOS 6 look, tilt, simulated GPS and the icon are consistent** in every screen that offers them. A
@@ -52,7 +55,24 @@ rabbit hole.
 
 **Goat Simulator Z — free play mode does not start.** Needs a log.
 
-**iPad orientation.** Installs and boots; orientation is wrong throughout.
+**iPad — the device can't report which way it is facing.** The sideways picture is fixed (update 98); this is the
+rest. `GuestAgent.orientation()` asks the guest agent, whose `orientation` op resolves SpringBoard's
+`SBGetUIOrientation` and then checks the first eight bytes of that function against a hardcoded signature for
+3.1.3 (iPod touch 2G, build 7E18). The iPad runs 3.2, the bytes differ, and it returns `-ENOSYS` rather than guess
+another firmware's MIG wire ABI — the right call, since that call is an unbounded `mach_msg` and a wrong guess can
+hang or kill SpringBoard. So the screen doesn't follow a game that rotates itself.
+
+To fix it properly we need 3.2's `SBGetUIOrientation` prologue bytes *and* confirmation that its message id
+(`0x1e8496`) and reply layout match, which means reading the iPad's own `SpringBoardServices`. Note also that the
+agent binary comes from the Mac release's guest tools (`contrib/it-agent/build.sh`), not from this repo, so an
+agent-side fix needs that established first; a host-side or app-side route may be cheaper. Worth doing: make the
+refusal report the bytes it found instead of a bare "not supported", so one log from the device is enough to add
+the signature with evidence rather than guesswork.
+
+**Screenshots are saved as the panel scanned them**, with no turn applied, on every device. On a phone that matches
+what the real hardware did (a landscape game's screenshot really was a 320x480 portrait image with sideways
+content), so this is left alone deliberately; on an iPad it means a sideways file. Upstream folds its own
+`guestTurn` into capture (`PanelCapture.quarterTurns`). Low stakes, and changing it risks regressing the phones.
 
 **Monopoly (both) — OES_matrix_palette.** Classic asks `GL_MAX_VERTEX_UNITS_OES` and dies ~23 s into starting a
 game; Here & Now calls `glCurrentPaletteMatrixOES`, `glMatrixIndexPointerOES` and `glWeightPointerOES`, all

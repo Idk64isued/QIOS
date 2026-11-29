@@ -158,6 +158,22 @@ final class DisplayUIView: UIView {
     }
     static let turnsChanged = Notification.Name("LightTouchScreenTurns")
 
+    /// The quarter-turn from the panel's scan to the upright device, clockwise, owed before anything the user or
+    /// the guest asks for. A panel scans out the one way it is mounted, whatever way the device is held, and the
+    /// guest lays its UI out inside that. The iPad's is mounted landscape (1024x768) and its portrait SpringBoard
+    /// arrives with the status bar along the panel's left edge, so its picture owes a quarter turn clockwise to
+    /// stand upright in a portrait shell; the iPods and iPhones scan 320x480 upright and owe none. The 3D view has
+    /// always done this for itself (Model3D.surfaceRotation), which is why the iPad read right there and sideways
+    /// in every other view.
+    ///
+    /// UIKit picks the turn from the panel's shape, not the board: it swaps the display's bounds and sets the main
+    /// screen's orientation only when the panel is wider than tall, so a square or taller panel gets the UI as
+    /// scanned. One rule, the same one the 3D view and the Mac app use (Board.guestTurn). Read from the frames
+    /// themselves rather than the board, because the scan is what the guest actually laid its UI out in: the
+    /// machine list arrives from the emulator library at run time and isn't always there when a view appears, and
+    /// a panel sized by hand has no board to ask.
+    static func panelTurn(forScan scan: CGSize) -> Int { scan.width > scan.height ? 1 : 0 }
+
     var qemu: QemuRuntime?
     /// Settings › Sharp pixels: the guest's pixels scaled up as crisp squares (nearest) rather than smoothed.
     nonisolated static var sharpPixels: Bool { UserDefaults.standard.object(forKey: "sharpPixels") as? Bool ?? true }
@@ -165,7 +181,12 @@ final class DisplayUIView: UIView {
     private let metal: MetalPresenter?
     /// The picture, turned inside this view; the view itself never turns, so UIKit's touch coordinates stay plain.
     private let screen: CALayer
-    private var shownTurns = 0
+    /// The turn asked for (DisplayUIView.turns), upright-relative.
+    private var requestedTurns = 0
+    /// The panel's own mounting, from the newest frame's shape.
+    private var panelTurns = 0
+    /// What the picture is actually drawn at, and what touches are turned back by.
+    private var shownTurns: Int { ((requestedTurns + panelTurns) % 4 + 4) % 4 }
     weak var keyboardBridge: UIView?
     private var link: CADisplayLink?
     private var serial: UInt64 = 0
@@ -186,7 +207,7 @@ final class DisplayUIView: UIView {
         layer.addSublayer(screen)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged), name: UserDefaults.didChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged), name: AutoCool.changed, object: nil)
-        shownTurns = Self.turns
+        requestedTurns = Self.turns
         NotificationCenter.default.addObserver(self, selector: #selector(screenTurnsChanged), name: Self.turnsChanged, object: nil)
         // Two fingers, so a pinch lands on the device's own screen (Photos, Safari, Maps) instead of zooming
         // this app's view of it.
@@ -214,7 +235,7 @@ final class DisplayUIView: UIView {
     }
 
     @objc private func screenTurnsChanged() {
-        shownTurns = Self.turns
+        requestedTurns = Self.turns
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.35)
         layoutScreen()
@@ -269,6 +290,17 @@ final class DisplayUIView: UIView {
         let shown = serial
         guard qemu.frame(&pixels, &w, &h, &serial), let pixels, w > 0, h > 0 else { return }
         let width = Int(w), height = Int(h)
+        // The panel's mounting, from the scan itself: the iPad's is landscape, so its picture stands a quarter turn
+        // from upright before anything the user or the guest asks for. Checked before the frame is handed over, so
+        // none is ever drawn at the wrong turn.
+        let panel = Self.panelTurn(forScan: CGSize(width: width, height: height))
+        if panel != panelTurns {
+            panelTurns = panel
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layoutScreen()
+            CATransaction.commit()
+        }
         // Copied only when the recorder can take it (ScreenRecorder.reserveFrame): no 2.4 MB copy for a frame it skips.
         if let recorder = ScreenRecorder.active, recorder.width == width, recorder.height == height, recorder.reserveFrame() {
             recorder.append(bgra: Data(bytes: pixels, count: width * height * 4), width: width, height: height, reserved: true)
@@ -287,7 +319,11 @@ final class DisplayUIView: UIView {
         }
         imageSize = CGSize(width: width, height: height)
         PerfStats.frames += 1
-        if PerfStats.frames == 1 { LTMLog.note("first guest frame \(w)x\(h)\(metal != nil ? ", Metal" : "")") }
+        if PerfStats.frames == 1 {
+            LTMLog.note(
+                "first guest frame \(w)x\(h)\(metal != nil ? ", Metal" : "")"
+                    + (panelTurns != 0 ? ", panel mounted sideways: turned a quarter clockwise to stand upright" : ""))
+        }
     }
 
     /// Where the aspect-fit image sits inside the picture's (unturned) layer.
