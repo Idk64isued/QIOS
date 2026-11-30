@@ -332,16 +332,41 @@ extension GuestAgent {
         }
         let was = (plist["DBVersion"] as? NSNumber)?.intValue ?? 0
         guard was > 2 else { return }
+
+        // Two ways to say it, because the obvious one does not work here. Checkpoint.xml holds the defaults
+        // lockdownd starts from, and writing it back came out as "Put failed: error 5 (Input/output error)" on a
+        // stock 2.2.1 -- that file will not be overwritten in place whatever the agent is allowed to do.
+        //
+        // data_ark.plist is lockdownd's own store of changed values, and it is the file that overrides those
+        // defaults: it is exactly what a value set over USB lands in, and the brick flag is already written there
+        // every time a device is rescued, so it is known to take a write and to be read at the next start.
+        var arkWritten = false
+        if let data = await getFile(Self.lockdownArk),
+            var ark = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            ark["com.apple.mobile.iTunes-DBVersion"] = 2
+            if let out = try? PropertyListSerialization.data(fromPropertyList: ark, format: .binary, options: 0),
+                await putData(out, guestPath: Self.lockdownArk, mode: "0600") {
+                _ = await chown(uid: 0, gid: 0, path: Self.lockdownArk)
+                arkWritten = true
+            }
+        }
+
         plist["DBVersion"] = 2
-        guard let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
-            await putData(out, guestPath: Self.checkpoint, mode: "0644")
-        else {
-            log("Music: DBVersion is \(was) and it could not be changed. This device will refuse the library.")
+        var fileWritten = false
+        if let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+            fileWritten = await putData(out, guestPath: Self.checkpoint, mode: "0644")
+        }
+
+        guard arkWritten || fileWritten else {
+            log("Music: DBVersion is \(was) and neither \(Self.checkpoint) nor lockdown\u{2019}s own store would "
+                + "take the change, so this device will refuse the library. \(lastLog)")
             return
         }
         _ = await sync()
-        log("Music: DBVersion was \(was), which makes this device demand a FairPlay-signed library. Set to 2, so "
-            + "it reads the one this app writes. Restarting lockdownd so it sees the new value.")
+        log("Music: DBVersion was \(was), which makes this device demand a FairPlay-signed library. Set to 2 in "
+            + (arkWritten && fileWritten ? "both lockdown\u{2019}s store and Checkpoint.xml"
+               : arkWritten ? "lockdown\u{2019}s own store (Checkpoint.xml would not take it)"
+               : "Checkpoint.xml") + ", so it reads the one this app writes. Restarting lockdownd.")
         _ = await run(["/bin/launchctl", "stop", "com.apple.mobile.lockdown"], timeout: 20)
     }
 

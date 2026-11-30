@@ -3,6 +3,36 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 8
+
+DP 7's two new log lines did their job: both questions it was meant to answer came back answered, and one of the
+answers says a previous guess was wrong.
+
+**Fixed**
+- **The database version is set where the device will actually take it.** DP 7 tried to lower `DBVersion` in
+  `/System/Library/Lockdown/Checkpoint.xml` and the device said `Put failed: error 5 (Input/output error)` --
+  that file will not be overwritten in place on a stock 2.2.1, whatever the agent is allowed to do. But
+  Checkpoint.xml only holds the defaults lockdownd starts from; `data_ark.plist` is its store of *changed* values
+  and the one that overrides them. It is where a value set over USB lands, and it is the file the brick flag is
+  already written to on every rescued device, so it is known to take a write and to be read at the next start.
+  Both are written now, and the log says which of them took it.
+
+**Changed**
+- **An install reads back what the device has said about the app.** The kernel is not the problem: DP 7 reported
+  `DoodleJump: signature matches the code`, and its binary was still running eight seconds after being started by
+  hand. So "The application ... cannot be opened" is SpringBoard's own refusal, and that sentence is the only
+  thing it ever puts on screen. It does report through ASL, which this app already reads -- that is where
+  installd's refusal reason was eventually found -- so an install now reads today's store back for anything said
+  about the app, without launching it. An earlier failed tap is still in there.
+
+**Known, and now known for certain**
+- **Apps that install and will not open on iPhone OS 2 are not a code-signing problem.** DP 6 fixed a real fault
+  on the strength of one kernel message, and that fault is real; it is not this one. What SpringBoard objects to
+  is still unknown, and the line above is there to find out.
+- **No FairPlayID on these devices**, so the library is written unsigned -- lockdown has no iTunes values at all
+  until iTunes has synced, which none of these have. The Mac app writes unsigned in the same situation, so this
+  is parity rather than a gap, and `DBVersion` is the part that matters.
+
 ## Halcyon DP 7
 
 **Fixed**

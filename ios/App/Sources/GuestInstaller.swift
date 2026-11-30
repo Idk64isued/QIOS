@@ -601,6 +601,22 @@ extension GuestAgent {
             }
         }
         log("Installed \(display) (\(bundleID)) at \(appPath)")
+        // 10. Anything the device has already said about this app, out of its own log.
+        //
+        // DP 7 settled that the kernel is happy with DoodleJump: its signature matches, and its binary was still
+        // running eight seconds after being started by hand. So "The application ... cannot be opened" is
+        // SpringBoard's own refusal, and SpringBoard says nothing on screen but that sentence. It does report
+        // through ASL, which this app can already read -- that is where installd's refusal reason was found --
+        // so an earlier failed tap is still in today's store and can be read back now, without launching
+        // anything. Today and yesterday only; the store is named by date.
+        if major <= 3, !executable.isEmpty {
+            let said = await guestSaid(mentioning: executable, onOrAfter: Date())
+            if said.isEmpty {
+                log("The device\u{2019}s own log has said nothing about \(executable).")
+            } else {
+                log("What the device has said about \(executable) \u{2014} " + said)
+            }
+        }
         progress(1, "Installed")
         return InstalledApp(name: display, bundleID: bundleID, path: appPath, needsRestart: needsRestart)
     }

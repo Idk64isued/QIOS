@@ -233,6 +233,12 @@ extension GuestAgent {
     /// The format is a record stream, but every value in it is a NUL-terminated string, so the messages can be
     /// recovered by reading the printable runs — enough to see what installd said, which is all this is for.
     func installdSaid(onOrAfter when: Date) async -> String {
+        await guestSaid(mentioning: "install", onOrAfter: when)
+    }
+
+    /// The same store, read for anything: SpringBoard's reason for refusing to open an app is in here too, and
+    /// "The application ... cannot be opened" is all it ever puts on screen.
+    func guestSaid(mentioning needle: String, onOrAfter when: Date) async -> String {
         guard ops.contains("get") else { return "" }
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
@@ -247,7 +253,7 @@ extension GuestAgent {
         }
         for name in names {
             guard let data = await getFile(InstallDLog.asl + "/" + name), data.count > 16 else { continue }
-            let said = Self.aslMessages(in: data, mentioning: "install")
+            let said = Self.aslMessages(in: data, mentioning: needle)
             if !said.isEmpty {
                 return "ASL \(name): " + said.suffix(6).joined(separator: " / ")
             }
