@@ -3,6 +3,42 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 9
+
+**Fixed**
+- **Music on iPhone OS 2 works.** Five songs, listed, playing, Cover Flow and all. `DBVersion` was the whole of
+  it, and lockdown took the change in both places this time.
+
+- **Apps on iPhone OS 2: the signature is replaced, always.** DP 8 said the kernel had no objection to
+  DoodleJump. It was wrong, and so was the instrument that said it. The probe ran the app's binary, got no answer
+  in eight seconds, and reported "still running, so the kernel allows it" -- a guess dressed up as a finding.
+  The device's own console, in the same session, says what really happened:
+
+      it_agent[57] Container: /private/var/mobile/Applications/65D2D370-...
+      CODESIGNING: vm_fault_enter(0x1000): ... *** INVALID PAGE ***
+      it_agent[69] Container: /private/var/mobile/Applications/E98CE1F7-...
+      CODESIGNING: vm_fault_enter(0x1000): ... *** INVALID PAGE ***
+
+  Those two containers are DoodleJump and Google. Both were refused at the page they start on, moments after
+  being started, while the log said the kernel was happy.
+
+  So it is a code-signing refusal, and the thing to explain is why a signature this app reads as valid is one
+  the device will not take. The likeliest answer is the hash: a CodeDirectory built from SHA-256 verifies
+  perfectly here and is unreadable to a kernel built in 2008, which hashes the page with SHA-1 and compares it
+  against something that was never a SHA-1 hash. Nothing can match. The log now names the hash each binary is
+  signed with, so that is answered rather than assumed.
+
+  And on iPhone OS 2 every signature is now replaced on the way in, whatever it looked like, with an ad-hoc
+  SHA-1 one. That question has been reasoned about wrongly twice; ours is one that kernel can definitely read,
+  and the apps it replaces do not run as they are.
+
+- **The probe no longer guesses.** It reads the kernel console for `INVALID PAGE` after running the binary, and
+  when the console says nothing either way, so does it.
+
+**Still to come**
+- **Cover art on iPhone OS 1 and 2.** The Mac app writes an ArtworkDB and the thumbnails beside it; none of that
+  is ported yet, so Music draws its placeholder note. Cover Flow works, it just has nothing to show.
+
 ## Halcyon DP 8
 
 DP 7's two new log lines did their job: both questions it was meant to answer came back answered, and one of the

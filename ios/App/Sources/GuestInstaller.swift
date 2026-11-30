@@ -344,22 +344,28 @@ extension GuestAgent {
         // icon is tapped, so this asks nothing of the device it is not already being asked.
         if major <= 3, !executable.isEmpty {
             let binary = appPath + "/" + executable
-            if let probe = await run([binary], timeout: 8) {
-                if probe.status == 137 {
-                    log("\(display)\u{2019}s binary was killed the instant it started (exit 137, SIGKILL). That is "
-                        + "the kernel refusing its code signature, and it is the whole reason the app will not "
-                        + "open: nothing else gets a say.")
-                } else if probe.status < 0 {
-                    log("\(display)\u{2019}s binary could not be started at all: "
-                        + String(cString: strerror(Int32(-probe.status))) + ". Not a signature problem.")
-                } else {
-                    log("\(display)\u{2019}s binary starts and the kernel allows it (exit \(probe.status) run on "
-                        + "its own, which an app without a Home screen behind it is expected to do). Whatever "
-                        + "stops it opening is not its code signature.")
-                }
+            // Where the kernel's own console has got to, so only what this probe causes is read back afterwards.
+            let mark = Self.serialLength()
+            let probe = await run([binary], timeout: 8)
+            let refused = Self.serialSaid("INVALID PAGE", after: mark)
+            if refused {
+                log("\(display)\u{2019}s binary was refused by the kernel: its console says CODESIGNING ... "
+                    + "INVALID PAGE for the page the app starts on. That is the whole reason it will not open.")
+            } else if let probe, probe.status == 137 {
+                log("\(display)\u{2019}s binary was killed the instant it started (exit 137, SIGKILL), which on "
+                    + "this device means its code signature was refused.")
+            } else if let probe, probe.status < 0 {
+                log("\(display)\u{2019}s binary could not be started at all: "
+                    + String(cString: strerror(Int32(-probe.status))) + ".")
+            } else if let probe {
+                log("\(display)\u{2019}s binary starts and the kernel allows it (exit \(probe.status) run on its "
+                    + "own, which an app with no Home screen behind it is expected to do).")
             } else {
-                log("\(display)\u{2019}s binary was still running after 8 seconds, so the kernel allows it. "
-                    + "Whatever stops it opening is not its code signature.")
+                // Eight seconds and no answer. This used to be reported as "still running, so the kernel allows
+                // it", which was a guess dressed as a finding: the console showed the page being refused moments
+                // after each one. Now the console is read, and when it says nothing either way, so does this.
+                log("\(display)\u{2019}s binary did not answer in 8 seconds and the kernel console says nothing "
+                    + "about it, so this says nothing either: it may be running, it may be stuck.")
             }
         }
 
@@ -887,24 +893,41 @@ extension GuestAgent {
             seen.append("\(name): \(report.description)")
             if report.stillEncrypted { encrypted.append(name) }
             if report.states.contains(.unsigned) { unsigned.append(name) }
-            guard report.isStale else { continue }
-            // Only where it is fatal. iPhone OS 3 and everything after it honour cs_enforcement_disable=1, which
-            // every device here boots with, and run a binary whose hashes are wrong without complaint -- so on
-            // those a stale signature is worth saying out loud and nothing more. Touching a binary that already
-            // works could only make it worse.
+            // Two different ways a signature can be one this device cannot meet.
+            //
+            // The obvious one is a signature that no longer matches its code, which is what a decrypted app
+            // carries. The other took three guesses to find: a CodeDirectory built from SHA-256. That verifies
+            // perfectly here -- "signature matches the code" is exactly what DP 7 reported for DoodleJump, and
+            // DoodleJump was killed at its first page anyway -- because the kernel doing the real checking was
+            // built in 2008 and knows only SHA-1. It hashes the page with SHA-1, compares it against a SHA-256
+            // hash, and of course they differ. A signature nothing can satisfy.
+            //
+            // Both are mended the same way and the new signature is SHA-1, which is all that kernel can read.
+            // iPhone OS 3 and everything after it honour cs_enforcement_disable=1, which every device here boots
+            // with, and run a binary the kernel dislikes without complaint. There a finding is worth saying out
+            // loud and nothing more: touching a binary that already works could only make it worse.
             guard major <= 2 else {
-                lines.append("\(name): its code signature no longer matches its code (a decrypted app). This "
-                    + "device runs it anyway, so it is left as it is.")
+                if report.isStale || report.needsSHA1 {
+                    lines.append("\(name): \(report.description). This device runs it anyway, so it is left "
+                        + "as it is.")
+                }
                 continue
             }
-            if ((try? MachOSignature.resign(url)) ?? 0) > 0 {
+            // On iPhone OS 2 every signature is replaced, whatever it looked like on the way in, because the
+            // question "is this signature acceptable to that kernel" has now been got wrong twice by reasoning
+            // about it. Ours is one it can definitely read, and the apps it replaces do not run as they are.
+            let why = report.isStale
+                ? "its signature no longer matched its code, which is what a decrypted app carries"
+                : report.needsSHA1
+                    ? "its signature is built from SHA-256, which this kernel cannot hash \u{2014} it checks with "
+                        + "SHA-1, so nothing could ever match"
+                    : "iPhone OS 2 is the one version that refuses a signature it cannot verify itself"
+            if ((try? MachOSignature.resign(url, force: true)) ?? 0) > 0 {
                 mended += 1
-                lines.append("\(name): its code signature no longer matched its code, which is what a decrypted "
-                    + "app carries. Signed it again over the code as it actually is \u{2014} the kernel refuses a "
-                    + "page that doesn\u{2019}t match its signature whatever the boot arguments say.")
+                lines.append("\(name): \(report.description). Signed again with SHA-1 over the code as it "
+                    + "actually is, because \(why).")
             } else {
-                lines.append("\(name) has a code signature that no longer matches its code, and it could not be "
-                    + "replaced. The device will refuse to open it.")
+                lines.append("\(name): \(report.description), and it could not be replaced.")
             }
         }
         // Not mended, because making a signature where there was none means finding room for a load command in a
@@ -926,6 +949,22 @@ extension GuestAgent {
                 + (seen.count > 6 ? "; and \(seen.count - 6) more" : ""))
         }
         return lines
+    }
+
+    /// How much the running device has written to its serial console so far.
+    nonisolated static func serialLength() -> Int {
+        (try? FileManager.default.attributesOfItem(atPath: LTMLog.serialURL.path)[.size] as? NSNumber)?.intValue ?? 0
+    }
+
+    /// Whether the console has said `needle` since it was `mark` bytes long. The kernel reports a refused code
+    /// signature here and nowhere else -- no crash report, nothing in ASL, and all SpringBoard says is that the
+    /// app cannot be opened -- so this is the one place an answer exists.
+    nonisolated static func serialSaid(_ needle: String, after mark: Int) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: LTMLog.serialURL) else { return false }
+        defer { try? handle.close() }
+        try? handle.seek(toOffset: UInt64(max(0, mark)))
+        guard let data = try? handle.readToEnd(), !data.isEmpty else { return false }
+        return String(decoding: data, as: UTF8.self).contains(needle)
     }
 
     typealias BundleFile = (local: URL, guest: String, size: Int, executable: Bool)

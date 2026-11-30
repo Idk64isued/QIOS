@@ -52,6 +52,12 @@ enum MachOSignature {
         /// True when any slice has LC_ENCRYPTION_INFO with a non-zero cryptid: the code is still encrypted, which
         /// only the device it was bought on can undo. Signing it again will not make such an app run.
         var stillEncrypted = false
+        /// The hash each slice's CodeDirectory is built from: 1 is SHA-1, 2 and 3 are SHA-256. It matters because
+        /// the kernel doing the checking was built in 2008 and knows only SHA-1: a CodeDirectory full of SHA-256
+        /// hashes verifies perfectly here and is gibberish to it, which is a signature that cannot be met.
+        var hashTypes: [UInt8] = []
+        /// True where a slice is signed with something this device's kernel cannot hash.
+        var needsSHA1: Bool { hashTypes.contains { $0 != 1 } }
         /// True when at least one slice is signed and its pages no longer match.
         var isStale: Bool { states.contains { if case .stale = $0 { return true } else { return false } } }
         /// One short line for the log, said whether or not anything needs doing about it.
@@ -66,6 +72,8 @@ enum MachOSignature {
                 }
             }
             if parts.isEmpty { parts = ["not a Mach-O after all"] }
+            let named = hashTypes.map { $0 == 1 ? "SHA-1" : $0 == 2 || $0 == 3 ? "SHA-256" : "hash type \($0)" }
+            if !named.isEmpty { parts.append("hashed with " + Set(named).sorted().joined(separator: " and ")) }
             if stillEncrypted { parts.append("still FairPlay-encrypted") }
             return parts.joined(separator: " + ")
         }
@@ -153,13 +161,16 @@ enum MachOSignature {
                 report.states.append(.unsigned)
                 continue
             }
-            report.states.append(check(data, slice: slice, signatureAt: signature.off))
+            var kind: UInt8?
+            report.states.append(check(data, slice: slice, signatureAt: signature.off, hashType: &kind))
+            if let kind { report.hashTypes.append(kind) }
         }
         return report
     }
 
     /// Hashes the slice's pages and compares them with its CodeDirectory.
-    private static func check(_ data: Data, slice: Int, signatureAt base: Int) -> State {
+    private static func check(_ data: Data, slice: Int, signatureAt base: Int,
+                              hashType found: inout UInt8?) -> State {
         // An embedded signature is a SuperBlob: magic, total length, how many blobs, then (type, offset) pairs.
         guard be32(data, base) == superBlobMagic else { return .notMachO }
         let count = Int(be32(data, base + 8))
@@ -178,6 +189,7 @@ enum MachOSignature {
         let codeLimit = Int(be32(data, cd + 32))
         let hashSize = Int(data[data.startIndex + cd + 36])
         let hashType = data[data.startIndex + cd + 37]
+        found = hashType
         let pageShift = data[data.startIndex + cd + 39]
         guard slots > 0, hashSize > 0, pageShift > 0, pageShift < 31,
             codeLimit > 0, slice + codeLimit <= data.count
@@ -213,7 +225,7 @@ enum MachOSignature {
     /// Replaces the signature of every slice whose pages no longer match with an ad-hoc one that does.
     /// Returns how many slices were re-signed; 0 when there was nothing to do or it could not be done.
     @discardableResult
-    nonisolated static func resign(_ url: URL) throws -> Int {
+    nonisolated static func resign(_ url: URL, force: Bool = false) throws -> Int {
         var data = try Data(contentsOf: url)
         let places = slices(data)
         var done = 0
@@ -221,9 +233,10 @@ enum MachOSignature {
         // the next slice away from the offset its fat header gives. Nothing here grows a fat slice (see below),
         // but working backwards keeps the offsets this loop reads correct whatever happens.
         for slice in places.sorted(by: >) {
+            var kind: UInt8?
             guard let command = signatureCommand(data, slice: slice),
                 let at = signatureOffset(data, slice: slice),
-                isStale(check(data, slice: slice, signatureAt: at))
+                force || isStale(check(data, slice: slice, signatureAt: at, hashType: &kind))
             else { continue }
             let was = Int(le32(data, command + 12))
             let identifier = oldIdentifier(data, signatureAt: at) ?? "halcyon"
