@@ -278,11 +278,72 @@ extension GuestAgent {
     /// predates the devices that check, and an unsigned database is what iTunes wrote for them.
     /// The device's own identity, for signing the database, or nil to leave it unsigned.
     ///
-    /// The signature (hash58) exists so a device can tell its own library from one copied off another. The
-    /// hardware this port emulates predates the firmware that checks it, and iTunes wrote these unsigned for
-    /// those devices, so nil is a correct answer rather than a missing feature. If a guest ever turns out to
-    /// want one, it comes from lockdown's FairPlayID -- `FirstGenMusic.fireWireID` already takes that hex.
-    func firstGenIdentity() -> String? { nil }
+    /// Where lockdownd keeps its own values, including the ones below. It flattens domain and key into one
+    /// string: `-BrickState` for the global domain, `<domain>-<key>` for everything else.
+    private static let lockdownArk = "/var/root/Library/Lockdown/data_ark.plist"
+
+    /// A value lockdownd holds, read out of its store. The Mac app asks lockdownd for these over USB
+    /// (`services.lockdownValue`); there is no USB here, and the agent is root, so the file answers instead.
+    func lockdownValue(_ key: String, domain: String) async -> String? {
+        guard let data = await getFile(Self.lockdownArk),
+            let ark = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return nil }
+        for name in ["\(domain)-\(key)", "-\(key)", key] {
+            if let value = ark[name] as? String, !value.isEmpty { return value }
+        }
+        // Last resort: any domain at all with this key, since the only thing certain about the flattening is
+        // the dash, which `-BrickState` shows.
+        for (name, value) in ark where name.hasSuffix("-" + key) {
+            if let text = value as? String, !text.isEmpty { return text }
+        }
+        let shown = ark.keys.filter { $0.localizedCaseInsensitiveContains("itunes") || $0.hasSuffix("ID") }
+        log("Lockdown has no \(key): the keys it does have that look related are "
+            + (shown.isEmpty ? "none" : shown.sorted().joined(separator: ", ")))
+        return nil
+    }
+
+    /// The FairPlayID lockdown keeps for iTunes, whose first 8 bytes key hash58. This is what the Mac app reads,
+    /// from the same place by a different road.
+    ///
+    /// It used to return nil on the belief that the hardware here predates the firmware that checks the
+    /// signature. It does not: the iPod touch 2G on 2.2.1 checks it, and an unsigned library is simply not
+    /// listed -- the songs copy in, the database is written, and Music shows an empty library with nothing
+    /// anywhere to say why.
+    func firstGenIdentity() async -> String? {
+        await lockdownValue("FairPlayID", domain: "com.apple.mobile.iTunes")
+    }
+
+    /// Where iPhone OS keeps the database version it expects.
+    private static let checkpoint = "/System/Library/Lockdown/Checkpoint.xml"
+
+    /// iPhone OS 2 ships `DBVersion = 4`, which makes MusicLibrary's ReadDulcimerDB demand FairPlay's hash72 and
+    /// an `iTunesDB.p7b` beside the library -- neither of which anything but iTunes can produce. Lowering it to 2
+    /// tells ReadDulcimerDB to read the plain binary iTunesDB this app writes, which is what 1.x does anyway.
+    ///
+    /// Straight out of the Mac app (`FirstGenLibrary.ensureLegacyDatabaseVersion`), which has needed it all along.
+    /// It changes nothing where the file already says 2 or less, and lockdownd is restarted so it reads the new
+    /// value rather than the one it loaded at boot.
+    func ensureLegacyDatabaseVersion() async {
+        guard let data = await getFile(Self.checkpoint),
+            var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else {
+            log("Music: couldn\u{2019}t read \(Self.checkpoint), so the database version is whatever it was.")
+            return
+        }
+        let was = (plist["DBVersion"] as? NSNumber)?.intValue ?? 0
+        guard was > 2 else { return }
+        plist["DBVersion"] = 2
+        guard let out = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
+            await putData(out, guestPath: Self.checkpoint, mode: "0644")
+        else {
+            log("Music: DBVersion is \(was) and it could not be changed. This device will refuse the library.")
+            return
+        }
+        _ = await sync()
+        log("Music: DBVersion was \(was), which makes this device demand a FairPlay-signed library. Set to 2, so "
+            + "it reads the one this app writes. Restarting lockdownd so it sees the new value.")
+        _ = await run(["/bin/launchctl", "stop", "com.apple.mobile.lockdown"], timeout: 20)
+    }
 
     func importSongFirstGen(_ song: PreparedSong, progress: @escaping (String) -> Void) async throws -> String {
         let tags = (try? PropertyListSerialization.propertyList(
@@ -302,6 +363,8 @@ extension GuestAgent {
         progress("Preparing \(song.title)\u{2026}")
         // runHelper runs lt-mkdirs in the guest, which has to be there first. The 3.1+ path does this too.
         try await ensureHelper()
+        // And the device has to be willing to read a library of this kind at all before one is written.
+        await ensureLegacyDatabaseVersion()
         // Every level, in order. lt-mkdirs is mkdir(2) once per path and nothing more -- it does not make parents,
         // and it ignores its errors and exits 0 so that setting the owner of files that already exist is not an
         // error either. With "Music" missing from this list, mkdir of "Music/F00" failed with ENOENT, said nothing,
@@ -380,11 +443,12 @@ extension GuestAgent {
             )
         }
         var database = FirstGenMusic.make(tracks, databaseID: 0x4C54_4D44_4200_0001)
-        if let hex = firstGenIdentity(), let id = FirstGenMusic.fireWireID(hex) {
+        if let hex = await firstGenIdentity(), let id = FirstGenMusic.fireWireID(hex) {
             database = FirstGenMusic.signed(database, fireWireID: id)
-            log("iTunesDB signed for \(hex.prefix(16))")
+            log("iTunesDB signed (hash58) for \(hex.prefix(16))")
         } else {
-            log("iTunesDB left unsigned (no device identity); 1.x does not require one")
+            log("iTunesDB left unsigned: this device has no FairPlayID to sign it with. Where the device checks "
+                + "the signature, Music will show an empty library.")
         }
         guard await putData(database, guestPath: FirstGenMusic.databasePath, mode: "0644") else {
             throw InstallFailure(message: "Writing the music library failed. \(lastLog)")

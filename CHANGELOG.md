@@ -3,6 +3,50 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 7
+
+**Fixed**
+- **Music copies onto iPhone OS 2 and never appears.** Everything worked: the folders were made, 4.5 MB of song
+  went across, the database was written, the log said the library lists two songs. Music showed nothing, and a
+  restart changed nothing, because the device was never going to read that library.
+
+  Two reasons, and the Mac app has known both for a long time -- this is parity work that was simply never carried
+  over.
+
+  First, `/System/Library/Lockdown/Checkpoint.xml` ships `DBVersion = 4` on iPhone OS 2. That tells MusicLibrary's
+  ReadDulcimerDB to demand FairPlay's hash72 and an `iTunesDB.p7b` beside the library, neither of which anything
+  but iTunes can make. Lowering it to 2 tells ReadDulcimerDB to read the plain binary iTunesDB this app writes,
+  which is what 1.x does anyway. It is set now, once, and lockdownd restarted so it sees the new value.
+
+  Second, the database was being written unsigned. The code to sign it (hash58, HMAC-SHA1 keyed from the device's
+  FireWire ID) has been here all along and is tested against libgpod's own implementation -- it was never called,
+  on a note in this file claiming the hardware predates the firmware that checks the signature. It does not. The
+  iPod touch 2G on 2.2.1 checks it, and an unsigned library is not listed, with nothing anywhere to say why. The
+  ID comes from lockdown's FairPlayID, which the Mac app asks lockdownd for over USB; there is no USB here, so it
+  is read out of lockdownd's own store, where the brick flag already comes from.
+
+  If a device has no FairPlayID the log now says so and names the keys lockdown does have, rather than leaving an
+  empty Music app as the only symptom.
+
+**Changed**
+- **An install now says what it saw, not only what it did.** DoodleJump was installed under DP 6 on a stock
+  iPhone OS 2, still would not open, and the log had not one word about its code signature -- so there was no way
+  to tell whether DP 6 had looked and found it fine, or never looked at all. Saying nothing when nothing needs
+  mending reads exactly like not having looked. Every Mach-O in the bundle now gets a line: no signature,
+  signature matches, stale from page N, unreadable, still encrypted.
+
+- **And the device is asked directly whether it will run the thing.** "The application ... cannot be opened" is
+  all SpringBoard ever says, for every reason there is. So the install runs the app's own binary once: a kernel
+  refusing a code signature kills it at its first instruction, which comes back as exit 137 -- the same answer
+  that identified the unsigned helper in DP 4. Any other answer means the binary started and the problem is
+  further in. SpringBoard starts it the same way when its icon is tapped, so this asks nothing new of the device.
+  Between these two lines the next report says which half of the problem this is, instead of another guess.
+
+**Note**
+- **An app installed before DP 6 is still broken, and reinstalling it is the fix.** The re-signing happens as an
+  app goes in, so anything already on a device went in under the old code and still carries the signature that
+  the kernel refuses. Delete it and install it again.
+
 ## Halcyon DP 6
 
 **Removed**

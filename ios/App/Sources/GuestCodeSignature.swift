@@ -54,6 +54,21 @@ enum MachOSignature {
         var stillEncrypted = false
         /// True when at least one slice is signed and its pages no longer match.
         var isStale: Bool { states.contains { if case .stale = $0 { return true } else { return false } } }
+        /// One short line for the log, said whether or not anything needs doing about it.
+        var description: String {
+            var parts = states.map { state -> String in
+                switch state {
+                case .unsigned: return "no signature"
+                case .matches: return "signature matches the code"
+                case .stale(let page): return "signature stale from page \(page)"
+                case .unknownHash(let kind): return "signature hashed with type \(kind), which this cannot check"
+                case .notMachO: return "signature present but unreadable"
+                }
+            }
+            if parts.isEmpty { parts = ["not a Mach-O after all"] }
+            if stillEncrypted { parts.append("still FairPlay-encrypted") }
+            return parts.joined(separator: " + ")
+        }
     }
 
     // MARK: - Mach-O geography

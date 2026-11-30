@@ -334,6 +334,35 @@ extension GuestAgent {
             }
         }
 
+        // 5c. Whether this device's kernel will run the binary at all, asked directly rather than inferred.
+        //
+        // "The application ... cannot be opened" is all SpringBoard ever says, and it says it for every reason
+        // there is. Running the app's own binary separates one of them from the rest: a kernel that refuses a
+        // code signature kills the process at its first instruction, which the agent reports as exit 137
+        // (SIGKILL) -- the same answer that identified the unsigned helper in DP 4. Any other answer means the
+        // binary started, and whatever stops the app is further in. SpringBoard starts it the same way when its
+        // icon is tapped, so this asks nothing of the device it is not already being asked.
+        if major <= 3, !executable.isEmpty {
+            let binary = appPath + "/" + executable
+            if let probe = await run([binary], timeout: 8) {
+                if probe.status == 137 {
+                    log("\(display)\u{2019}s binary was killed the instant it started (exit 137, SIGKILL). That is "
+                        + "the kernel refusing its code signature, and it is the whole reason the app will not "
+                        + "open: nothing else gets a say.")
+                } else if probe.status < 0 {
+                    log("\(display)\u{2019}s binary could not be started at all: "
+                        + String(cString: strerror(Int32(-probe.status))) + ". Not a signature problem.")
+                } else {
+                    log("\(display)\u{2019}s binary starts and the kernel allows it (exit \(probe.status) run on "
+                        + "its own, which an app without a Home screen behind it is expected to do). Whatever "
+                        + "stops it opening is not its code signature.")
+                }
+            } else {
+                log("\(display)\u{2019}s binary was still running after 8 seconds, so the kernel allows it. "
+                    + "Whatever stops it opening is not its code signature.")
+            }
+        }
+
         // 6. Register it. iPhone OS 2 and 3 take our word for it: an entry written into the cache by hand is listed
         // and drawn. iOS 4, 5 and 6 don't. iOS 5 drew the icon blank, iOS 6 never put the app on the Home screen at
         // all, and iOS 4 listed the app under its right name and drew the blank tile beside it — however the entry
@@ -816,6 +845,11 @@ extension GuestAgent {
         var mended = 0
         var unsigned: [String] = []
         var encrypted: [String] = []
+        // What was found, said whether or not anything was done about it. Saying nothing when nothing needs
+        // mending reads exactly like not having looked, and that cost a round trip: an app installed under DP 6
+        // still would not open and the log had not one word about its signature, so there was no way to tell
+        // whether it had been judged fine or never examined.
+        var seen: [String] = []
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
         guard let walker = FileManager.default.enumerator(at: bundle, includingPropertiesForKeys: keys) else {
             return []
@@ -834,6 +868,7 @@ extension GuestAgent {
 
             let report = MachOSignature.inspect(url)
             let name = url.lastPathComponent
+            seen.append("\(name): \(report.description)")
             if report.stillEncrypted { encrypted.append(name) }
             if report.states.contains(.unsigned) { unsigned.append(name) }
             guard report.isStale else { continue }
@@ -868,6 +903,12 @@ extension GuestAgent {
                 + "was bought on can undo that, so this copy will not open however it is installed.")
         }
         if mended > 1 { lines.append("Signed \(mended) binaries in the bundle again.") }
+        if seen.isEmpty {
+            lines.append("No Mach-O binary found anywhere in this bundle, which should be impossible for an app.")
+        } else {
+            lines.append("Code in this bundle: " + seen.prefix(6).joined(separator: "; ")
+                + (seen.count > 6 ? "; and \(seen.count - 6) more" : ""))
+        }
         return lines
     }
 
