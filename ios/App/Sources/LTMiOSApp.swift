@@ -1358,21 +1358,23 @@ struct EmulatorScreen: View {
                 if controls.orientation != 1 || controls.quarterTurns != 0 {
                     Button { controls.upright() } label: { Label("Upright", systemImage: "iphone") }
                 }
-                Divider()
-                Button {
-                    let steps = DisplayUIView.zoomSteps
-                    DisplayUIView.zoom = steps.first { $0 > DisplayUIView.zoom } ?? steps[steps.count - 1]
-                } label: { Label("Zoom in", systemImage: "plus.magnifyingglass") }
-                if DisplayUIView.zoom > 1 {
+                if DisplayUIView.zoomEnabled {
+                    Divider()
                     Button {
                         let steps = DisplayUIView.zoomSteps
-                        DisplayUIView.zoom = steps.last { $0 < DisplayUIView.zoom } ?? 1
-                    } label: { Label("Zoom out", systemImage: "minus.magnifyingglass") }
-                    Button { DisplayUIView.zoom = 1 } label: {
-                        Label("Fit the screen", systemImage: "arrow.down.right.and.arrow.up.left")
+                        DisplayUIView.zoom = steps.first { $0 > DisplayUIView.zoom } ?? steps[steps.count - 1]
+                    } label: { Label("Zoom in", systemImage: "plus.magnifyingglass") }
+                    if DisplayUIView.zoom > 1 {
+                        Button {
+                            let steps = DisplayUIView.zoomSteps
+                            DisplayUIView.zoom = steps.last { $0 < DisplayUIView.zoom } ?? 1
+                        } label: { Label("Zoom out", systemImage: "minus.magnifyingglass") }
+                        Button { DisplayUIView.zoom = 1 } label: {
+                            Label("Fit the screen", systemImage: "arrow.down.right.and.arrow.up.left")
+                        }
+                        // Said here because there is nowhere else to say it: a pinch belongs to the device.
+                        Text("Three fingers move the magnified screen.")
                     }
-                    // Said here because there is nowhere else to say it: a pinch belongs to the device.
-                    Text("Three fingers move the magnified screen.")
                 }
                 Divider()
                 Button { controls.shake() } label: { Label("Shake", systemImage: "waveform") }

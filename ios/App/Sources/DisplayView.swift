@@ -164,6 +164,10 @@ final class DisplayUIView: UIView {
     /// Not a pinch. One finger and two belong to the device itself -- a pinch has to reach Photos, Safari and Maps
     /// on the emulated screen rather than zoom this app's view of it -- so the guest claims at most two touches and
     /// the third is free. Zoom is chosen from the menu and the view is moved with three fingers.
+    /// Off. It went into DP 4 to be looked at and it was not liked, so the menu entries and the three-finger
+    /// gesture are both gone and the picture always fits. Everything below still works and is still compiled;
+    /// turning this back on brings it back whole, for whenever there is a better answer for an iPad on a phone.
+    static var zoomEnabled = false
     static var zoom: CGFloat = 1 {
         didSet { if oldValue != zoom { NotificationCenter.default.post(name: turnsChanged, object: nil) } }
     }
@@ -230,10 +234,12 @@ final class DisplayUIView: UIView {
         isMultipleTouchEnabled = true
         // Which leaves the third finger free: three of them move a magnified picture around. The guest's own
         // touches are cancelled when this takes over, and touchesCancelled lets its fingers go.
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(panned))
-        pan.minimumNumberOfTouches = 3
-        pan.maximumNumberOfTouches = 3
-        addGestureRecognizer(pan)
+        if Self.zoomEnabled {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(panned))
+            pan.minimumNumberOfTouches = 3
+            pan.maximumNumberOfTouches = 3
+            addGestureRecognizer(pan)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }

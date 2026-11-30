@@ -97,6 +97,19 @@ extension GuestAgent {
         {
             log("\(display) needs iOS \(minimum) and this device runs \(have): it is likely to quit as soon as it opens.")
         }
+        // 1b. A signature that no longer describes the code, which is what a decrypted App Store app carries.
+        // The kernel hashes each page the first time it is touched and refuses one that doesn't match, whatever
+        // the boot arguments told AMFI, so such an app is killed before main() and SpringBoard says only
+        // "cannot be opened". Signing it again over the code as it actually is puts the binary in the one state
+        // that kernel accepts. Only iPhone OS 2 needs this -- 3 and later take cs_enforcement_disable=1 and run
+        // a mismatched binary regardless -- so later devices get the finding in the log and nothing else. A
+        // signature that still matches is left exactly as it is, entitlements and all, on every version.
+        // (GuestCodeSignature.swift has the whole story.)
+        let signatures = await Task.detached(priority: .userInitiated) { [bundle, major] in
+            Self.mendSignatures(in: bundle, major: major)
+        }.value
+        for line in signatures { log(line) }
+
         guard !appName.contains("\n") else { throw InstallFailure(message: "The app\u{2019}s name has a line break in it.") }
         if let minimum = info["MinimumOSVersion"] as? String, let need = Int(minimum.prefix { $0 != "." }), need > major {
             log("\(display) asks for iPhone OS \(minimum); this device runs \(guestVersion ?? "?"). Installing anyway.")
@@ -304,7 +317,15 @@ extension GuestAgent {
                 if let art = artwork { return art }
                 return nil
             }
-            for (classic, retina) in [("Icon.png", false), ("Icon@2x.png", true)] where onDisk[classic] == nil {
+            // Icon.png and Icon@2x.png are the iPhone's names. The iPad has its own, Icon-72.png, and iPhone OS
+            // 3.2 -- which only ever ran on an iPad -- looks for that one for an iPad-native app before it falls
+            // back to anything else. A bundle that keeps its icons in an asset catalog has neither, so the tile
+            // comes up blank there for the same reason it did on iOS 4. On an iPhone the extra file is a few
+            // kilobytes nothing reads.
+            let minor = Int((guestVersion ?? "3.0").split(separator: ".").dropFirst().first ?? "0") ?? 0
+            var classics: [(String, Bool)] = [("Icon.png", false), ("Icon@2x.png", true)]
+            if major > 3 || (major == 3 && minor >= 2) { classics.append(("Icon-72.png", false)) }
+            for (classic, retina) in classics where onDisk[classic] == nil {
                 guard let source = pick(retina: retina) else { continue }
                 if await putFile(localURL: source, guestPath: top + classic, mode: "0644") {
                     try? await runHelper(uid: uid, gid: gid, paths: [top + classic], what: "set the icon\u{2019}s owner")
@@ -782,6 +803,72 @@ extension GuestAgent {
         log("App list entry: shaped like iOS's own (\(template.keys.count) keys: "
             + template.keys.sorted().joined(separator: ", ") + "). Ours: \(info.count) keys in, \(kept.count) kept.")
         return kept
+    }
+
+    /// Mends the code signature of every Mach-O in the bundle whose pages no longer match it -- on iPhone OS 2,
+    /// which is the only version that refuses to run one -- and says what it found either way. Nothing at all to
+    /// say is the usual case.
+    ///
+    /// Done to the unpacked copy in this install's own temporary folder, so the .ipa the person chose is never
+    /// touched and both ways of copying a bundle in (one archive, or file by file) send the mended binary.
+    nonisolated static func mendSignatures(in bundle: URL, major: Int) -> [String] {
+        var lines: [String] = []
+        var mended = 0
+        var unsigned: [String] = []
+        var encrypted: [String] = []
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let walker = FileManager.default.enumerator(at: bundle, includingPropertiesForKeys: keys) else {
+            return []
+        }
+        while let url = walker.nextObject() as? URL {
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
+            // Four bytes decide whether this is code at all, so the bundle's artwork and plists cost one read each.
+            guard let head = try? FileHandle(forReadingFrom: url) else { continue }
+            let magic = (try? head.read(upToCount: 4)) ?? Data()
+            try? head.close()
+            guard magic.count == 4 else { continue }
+            let word = magic.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+            let known: Set<UInt32> = [0xCAFE_BABE, 0xCAFE_BABF, 0xFEED_FACE, 0xFEED_FACF, 0xCEFA_EDFE, 0xCFFA_EDFE]
+            guard known.contains(word) else { continue }
+
+            let report = MachOSignature.inspect(url)
+            let name = url.lastPathComponent
+            if report.stillEncrypted { encrypted.append(name) }
+            if report.states.contains(.unsigned) { unsigned.append(name) }
+            guard report.isStale else { continue }
+            // Only where it is fatal. iPhone OS 3 and everything after it honour cs_enforcement_disable=1, which
+            // every device here boots with, and run a binary whose hashes are wrong without complaint -- so on
+            // those a stale signature is worth saying out loud and nothing more. Touching a binary that already
+            // works could only make it worse.
+            guard major <= 2 else {
+                lines.append("\(name): its code signature no longer matches its code (a decrypted app). This "
+                    + "device runs it anyway, so it is left as it is.")
+                continue
+            }
+            if ((try? MachOSignature.resign(url)) ?? 0) > 0 {
+                mended += 1
+                lines.append("\(name): its code signature no longer matched its code, which is what a decrypted "
+                    + "app carries. Signed it again over the code as it actually is \u{2014} the kernel refuses a "
+                    + "page that doesn\u{2019}t match its signature whatever the boot arguments say.")
+            } else {
+                lines.append("\(name) has a code signature that no longer matches its code, and it could not be "
+                    + "replaced. The device will refuse to open it.")
+            }
+        }
+        // Not mended, because making a signature where there was none means finding room for a load command in a
+        // header somebody else laid out. Said plainly instead, because on iPhone OS 2 this is fatal and looks
+        // exactly like every other reason an app won't open.
+        if major <= 2, !unsigned.isEmpty {
+            lines.append("No code signature at all: \(unsigned.joined(separator: ", ")). iPhone OS \(major) "
+                + "refuses to run an unsigned program, so this app will not open on this device. Later ones will.")
+        }
+        if !encrypted.isEmpty {
+            lines.append("Still FairPlay-encrypted: \(encrypted.joined(separator: ", ")). Only the device the app "
+                + "was bought on can undo that, so this copy will not open however it is installed.")
+        }
+        if mended > 1 { lines.append("Signed \(mended) binaries in the bundle again.") }
+        return lines
     }
 
     typealias BundleFile = (local: URL, guest: String, size: Int, executable: Bool)

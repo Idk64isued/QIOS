@@ -181,9 +181,12 @@ final class GuestAgent: ObservableObject {
     /// Posted when the brick flag has just been cleared, so the device can be restarted and the person told why:
     /// it only takes effect on the next boot, and a device still showing "Connect to iTunes" has nothing to lose.
     static let brickFlagCleared = Notification.Name("LightTouchBrickFlagCleared")
-    /// Done at most once a session. The repair loop comes round every few seconds, and if the write were ever not
-    /// to stick -- lockdownd owns that file and could write its own copy back -- clearing it again would restart
-    /// the device again, forever. Once is enough to find out whether it worked.
+    /// How many times this session has written the flag. The repair loop comes round every few seconds, and a
+    /// write that didn't stick would otherwise restart the device again, and again, forever. One restart is
+    /// allowed; if the flag is still set after it, the second pass says so and leaves the device alone, which is
+    /// the difference between a device that is stuck and an app that looks like it is bootlooping the device.
+    private var brickFlagWrites = 0
+    /// Set once the flag has been read and found already false: nothing more to do on this device, ever.
     private var brickFlagHandled = false
 
     /// Clears the flag that makes a device sit on "Connect to iTunes" forever, and says whether it changed anything.
@@ -210,7 +213,14 @@ final class GuestAgent: ObservableObject {
             brickFlagHandled = true   // nothing to do on this device; stop reading the file every few seconds
             return false
         }
-        brickFlagHandled = true
+        if brickFlagWrites > 0 {
+            // Written once already this session, and it is back. Either the write never reached the disk or
+            // lockdownd rewrote it; restarting again would only do the same thing again.
+            brickFlagHandled = true
+            log("Brick flag: cleared it once and the device still says it is bricked. Not restarting again \u{2014} "
+                + "send this log.")
+            return false
+        }
         ark["-BrickState"] = false
         guard let out = try? PropertyListSerialization.data(fromPropertyList: ark, format: .binary, options: 0) else {
             return false
@@ -220,6 +230,20 @@ final class GuestAgent: ObservableObject {
             return false
         }
         _ = await chown(uid: 0, gid: 0, path: Self.dataArk)
+        // The restart that follows is a hard reset: the guest is not asked to shut down, so anything its kernel
+        // is still holding in memory is simply gone. A file written a fraction of a second earlier is exactly
+        // that -- which is why clearing the flag and restarting left a device that came back bricked, looking for
+        // all the world like the fix had done nothing. sync(2) first, and the new value is on the disk the next
+        // boot reads. Nothing is counted as an attempt until the flush has happened, so a device whose agent
+        // couldn't flush gets another go next time round rather than being given up on.
+        if ops.contains("sync"), await sync() == false {
+            log("Brick flag: written, but the device wouldn\u{2019}t flush it to storage, so a restart now would "
+                + "lose it. Trying again shortly.")
+            return false
+        }
+        // And a moment for the emulated storage to take what the flush handed it.
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        brickFlagWrites += 1
         log("Brick flag cleared: this device said \u{201C}Connect to iTunes\u{201D} because it was still marked "
             + "bricked. Restarting it: the flag is only read at boot.")
         NotificationCenter.default.post(name: Self.brickFlagCleared, object: nil)

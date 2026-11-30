@@ -3,6 +3,71 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP 6
+
+**Removed**
+- **Zoom is off.** It went into DP 4 to be looked at, and it was not liked. The menu entries and the three-finger
+  gesture are both gone and the picture always fits the screen. The code is still there behind one switch, so it
+  can come back whole if there is ever a better answer for an iPad on a phone; the small-screen question is still
+  open, and this is not it.
+
+**Fixed**
+- **An app that installs but will not open.** "The application ... cannot be opened", no crash report, nothing in
+  the console naming it. The kernel log had it once, with no name attached:
+
+      CODESIGNING: vm_fault_enter(0x1000): page 0xe019d3b4 obj 0xc141e3d4 off 0x0 *** INVALID PAGE ***
+
+  0x1000 is where an armv6 app's first page lands. The kernel hashes every page the first time it is touched and
+  compares it against the signature the app carries; a page that doesn't match is refused and the app dies before
+  it starts. A decrypted App Store app is exactly that case -- the hashes cover the *encrypted* bytes, so the
+  moment a crack writes the decrypted ones back, the signature describes a binary that no longer exists.
+
+  DP 5 found half of this: iPhone OS 2 refuses to run a program with no signature. This is the other half --
+  every one of these devices refuses to run a program whose signature is *wrong* -- and the two together say what
+  to do. Not take the signature off, which would be fatal on iPhone OS 2; sign it again, over the code as it
+  actually is. Halcyon now does that to every binary in the bundle on the way in, keeping the app's own
+  identifier and its entitlements, and leaving a signature that still matches completely alone.
+
+  Only on iPhone OS 2. Everything from 3 onwards takes the `cs_enforcement_disable=1` these devices boot with
+  and runs a mismatched binary without complaint, so there a stale signature goes in the log and the binary is
+  not touched: an app that already opens cannot be made worse by this.
+
+  The signature it writes is byte-for-byte the one `build.py` makes for the guest helpers, which 43 tests stand
+  behind; that is checked against it directly, along with a real signed binary mended, a fat binary mended,
+  a healthy one left untouched to the byte, and the file's own headers left consistent.
+
+  An app that cannot be helped now says so by name instead of failing silently: one that is still FairPlay-
+  encrypted, and, on iPhone OS 2, one that has no signature at all.
+
+- **A blank icon on the iPad.** The app already copies a bundle's icon to the classic names when it has none --
+  that is what fixed the blank tile on iOS 4 -- but the names it wrote were the iPhone's, `Icon.png` and
+  `Icon@2x.png`. The iPad has its own, `Icon-72.png`, and iPhone OS 3.2 (which only ever ran on an iPad) looks for
+  that one for an iPad app. A modern bundle that keeps its icons in an asset catalog has none of the three, so the
+  tile came up blank there for exactly the reason it did on iOS 4. It is written now too, on 3.2 and later.
+
+  `ios/README.md` now writes down what the install actually does, step by numbered step, and which icon names are
+  written on which versions and why -- so if one of these ever breaks a version that worked, there is something to
+  compare against and one list to take a line out of, rather than a guess.
+
+- **Adding music to iPhone OS 1 and 2 failed with "No such file or directory".** The song is copied to
+  `iTunes_Control/Music/F00`, and the app asked the device to make `iTunes_Control`, `iTunes_Control/iTunes` and
+  `iTunes_Control/Music/F00` -- but not `iTunes_Control/Music` in between. `lt-mkdirs` is one `mkdir` per path and
+  nothing more: it does not make parents, and it cannot report a failure, because it ignores its errors so that
+  setting the owner of a file that already exists isn't one. So the folder was never made, nothing said so, and
+  the first part of the song landed on a path that didn't exist:
+
+      putpart failed at 258047: error 2 (No such file or directory)
+
+  The missing level is asked for now, and the folders are checked before three megabytes of song go after them,
+  so the next one of these names itself instead of arriving as an errno.
+
+- **"Connect to iTunes" came back after the restart that was supposed to fix it.** The flag was cleared and the
+  device restarted a fraction of a second later. That restart is a hard reset -- the guest isn't asked to shut
+  down -- so a file its kernel was still holding in memory simply went, and the device came back exactly as
+  bricked as before, which looks identical to the fix doing nothing. The write is flushed to storage now and
+  given a moment to land before anything restarts. If it still comes back, the second pass says so plainly and
+  stops, rather than leaving a device that looks like it is restarting for ever.
+
 ## Halcyon DP 5
 
 **Fixed**

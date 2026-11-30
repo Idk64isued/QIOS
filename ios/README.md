@@ -258,6 +258,55 @@ install waits up to 30 s and checks the rebuilt cache lists the app; if no cache
 the hand-made entry as a safety net. This path gets apps listed, but on iOS 4 and 5 their icons stayed blank — which
 is what moved those versions onto installd. The Apps list reads the same cache, so it works without a jailbreak too.
 
+### What an install actually does, in order
+
+Written down so that when one version breaks and the others don't, there is something to compare against. Each
+step is a numbered comment in `ios/App/Sources/GuestInstaller.swift`, so step 5b here is `// 5b.` there.
+
+1. **Unpack and read.** The .ipa is unzipped into a temporary folder of this install's own. Nothing below ever
+   touches the file you chose.
+1a. **Can this device run it.** The CPU slices, `MinimumOSVersion` and `UIRequiredDeviceCapabilities` go in the
+   log. Nothing is stopped: the app goes in either way, because being told why it quits is worth more than being
+   refused.
+1b. **The code signature.** On iPhone OS 2 only, a binary whose page hashes no longer match its signature is
+   signed again over the code as it is. See `GuestCodeSignature.swift`. Every other version is left alone.
+1b (the other one). **iOS 4 and later:** hand the whole .ipa to the device's own installd and stop here if it
+   takes it. Everything below is the fallback, and the whole path for iPhone OS 1 to 3.
+2. **Where it goes.** iPhone OS 2 and later: a container under `/var/mobile/Applications/<uuid>`, owned by
+   mobile. iPhone OS 1: `/Applications`.
+3. **What to copy.** The bundle walked into folders (parents first) and files. Symlinks are skipped -- the agent
+   cannot make one.
+4. **The helper.** `lt-mkdirs` is put into the guest if it isn't there.
+5. **The bundle.** Packed into one archive and unpacked in the guest by `lt-unpack` where that works; otherwise
+   file by file, then the owner set on every one.
+5b. **The icon** -- see below.
+6. **Registration.** iPhone OS 2 and 3: the entry is written into MobileInstallation's cache by hand. iOS 4 and
+   later: the cache is deleted and rebuilt from the folders on disk.
+7, 7b, 8. The download placeholder comes down, `uicache` runs where the device has it, and SpringBoard restarts.
+9. **The app list** is read back, and the install says what the device now thinks it has.
+
+### Icons: which names get written, and on what
+
+SpringBoard draws a blank tile when it looks for an icon file and doesn't find one -- and these versions look for
+names that a bundle built this decade does not contain, because its icons live in an asset catalog (`Assets.car`)
+that no iOS this old can read. So the app copies the best icon it can find to the names each version looks for.
+Nothing is ever overwritten: a bundle that already has one of these keeps its own.
+
+| Name | Written on | Who reads it |
+|---|---|---|
+| `Icon.png` | every version | every version's fallback |
+| `Icon@2x.png` | every version | Retina iPhones (iOS 4 and later) |
+| `Icon-72.png` | 3.2 and later | the iPad; iPhone OS 3.2 only ever ran on one |
+
+The source is the largest file among the names the bundle declares, falling back to any top-level PNG with
+"icon" in its name, then to the App Store artwork beside `Payload`. Largest, not first: `CFBundleIcons` lists
+its files smallest first, and taking the first one put a 29-pixel picture on a 57-pixel tile.
+
+**If one of these ever breaks a version**, the whole rule is the `classics` list in step 5b and nothing else
+depends on it. Taking a name back out is deleting its line. The log says which names were written
+(`Copied ... to Icon-72.png ...`), so a bad one can be identified from a report without guessing, and the file
+as it was before is `git show HEAD~1:ios/App/Sources/GuestInstaller.swift`.
+
 ## Closing the app
 
 With "Survive closing the app" on (Settings, on by default), going to the background saves the device, and a swipe

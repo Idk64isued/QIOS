@@ -302,11 +302,30 @@ extension GuestAgent {
         progress("Preparing \(song.title)\u{2026}")
         // runHelper runs lt-mkdirs in the guest, which has to be there first. The 3.1+ path does this too.
         try await ensureHelper()
+        // Every level, in order. lt-mkdirs is mkdir(2) once per path and nothing more -- it does not make parents,
+        // and it ignores its errors and exits 0 so that setting the owner of files that already exist is not an
+        // error either. With "Music" missing from this list, mkdir of "Music/F00" failed with ENOENT, said nothing,
+        // and the first part of the song landed on a folder that was never there:
+        //     putpart failed at 258047: error 2 (No such file or directory)
+        // iTunes_Control is made by the first iTunes sync, which no device here has ever had, so on a fresh guest
+        // none of these exist and all four have to be asked for.
         try await runHelper(uid: 501, gid: 501,
                             paths: ["/var/mobile/Media/iTunes_Control",
                                     "/var/mobile/Media/iTunes_Control/iTunes",
+                                    "/var/mobile/Media/iTunes_Control/Music",
                                     FirstGenMusic.musicFolder],
                             what: "make the music folders")
+        // And proof that they are there. lt-mkdirs cannot report a failure -- it exits 0 whatever happened -- so
+        // without this the next thing to notice a missing folder is the song copy, three megabytes later, with
+        // only an errno to say why. A file that can be made and taken away again says the folder exists and is
+        // writable, which is everything the rest of this needs. One byte rather than none, so that an agent that
+        // treats an empty body as nothing to do cannot answer yes to a question that was never asked.
+        let probe = FirstGenMusic.musicFolder + "/.ltm-folder"
+        guard await putData(Data([0x2E]), guestPath: probe, mode: "0644") else {
+            throw InstallFailure(message: "The device wouldn\u{2019}t make its music folders "
+                + "(\(FirstGenMusic.musicFolder)), so there is nowhere to put \(song.title).")
+        }
+        _ = await unlink(path: probe)
 
         // This app's own record of what it has put there: the database is rebuilt from it every time.
         var songs: [[String: Any]] = []
