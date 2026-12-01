@@ -1,0 +1,100 @@
+From 2b6be38c948302e5f6acdf06aebcf0a2e9c6ab2b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 18:45:28 -0700
+Subject: [PATCH] ios: say what happened in this window, not only since the
+ device started
+
+Every figure the accounting prints is an average over the whole session: the
+wall clock runs from the first dump and no counter is ever reset. A boot, a
+first install and ten minutes of idling therefore blur into one number, and
+the longer a device runs the more the beginning hides inside it. Two sessions
+cannot be compared that way, which is the only thing these numbers are for.
+
+Each dump now carries a second line for its own window: the run and io split,
+instructions and blocks a second, instructions a block, interrupts a second,
+the lookups, misses and jump-cache flushes in those five seconds, and the mix
+of reasons blocks ended. The cumulative line is unchanged, so a log from
+before this still reads the same way.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ accel/tcg/tcg-accel-ops-mttcg.c | 55 +++++++++++++++++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index ac7e84f..5923083 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -192,6 +192,11 @@ static void mttcg_acct_init(void)
+     acct_next_dump = acct_t0 + acct_interval_ns;
+ }
+ 
++/* The previous dump, so each one can also say what happened since it. */
++static int64_t last_now, last_run_ns, last_io_ns;
++static uint64_t last_insns, last_blocks, last_irqs, last_lookups, last_jc_misses;
++static uint64_t last_jc_flushes, last_tb_end[4];
++
+ static void mttcg_acct_dump(int64_t now)
+ {
+     double wall = (now - acct_t0) / 1e9;
+@@ -247,6 +252,56 @@ static void mttcg_acct_dump(int64_t now)
+                     acct_irq_name(b), b, it_acct_irqbit[b]);
+         }
+     }
++    /*
++     * And the same figures for this window alone.
++     *
++     * Everything above is an average over the whole session, so a boot, a
++     * first install and ten minutes of idling blur into one number, and the
++     * longer a device runs the more the beginning hides. Comparing two
++     * sessions -- the only way to find out whether a change helped -- needs
++     * the part that is happening now.
++     */
++    {
++        int64_t since = now - (last_now ? last_now : acct_t0);
++        double span = since / 1e9;
++        uint64_t ends = (it_acct_tb_end[0] - last_tb_end[0])
++                      + (it_acct_tb_end[1] - last_tb_end[1])
++                      + (it_acct_tb_end[2] - last_tb_end[2])
++                      + (it_acct_tb_end[3] - last_tb_end[3]);
++        uint64_t blocks = it_acct_blocks - last_blocks;
++
++        if (span > 0) {
++            fprintf(stderr, "[acct]   this window: run %5.1f%% io %5.1f%%  "
++                    "%.2f Minsn/s  %.0f blk/s (%.1f insn/blk)  %.0f irq/s  |  "
++                    "lookups %" PRIu64 " jc-miss %" PRIu64 " jc-flush %" PRIu64
++                    "  |  ends: translator %.0f%% buffer %.0f%% budget %.0f%% page %.0f%%\n",
++                    100.0 * (acct_run_ns - last_run_ns) / since,
++                    100.0 * (acct_io_ns - last_io_ns) / since,
++                    (it_acct_insns - last_insns) / span / 1e6,
++                    blocks / span,
++                    blocks ? (double)(it_acct_insns - last_insns) / blocks : 0.0,
++                    (it_acct_irqs - last_irqs) / span,
++                    it_acct_lookups - last_lookups,
++                    it_acct_jc_misses - last_jc_misses,
++                    it_acct_jc_flushes - last_jc_flushes,
++                    ends ? 100.0 * (it_acct_tb_end[0] - last_tb_end[0]) / ends : 0.0,
++                    ends ? 100.0 * (it_acct_tb_end[1] - last_tb_end[1]) / ends : 0.0,
++                    ends ? 100.0 * (it_acct_tb_end[2] - last_tb_end[2]) / ends : 0.0,
++                    ends ? 100.0 * (it_acct_tb_end[3] - last_tb_end[3]) / ends : 0.0);
++        }
++        last_now = now;
++        last_run_ns = acct_run_ns;
++        last_io_ns = acct_io_ns;
++        last_insns = it_acct_insns;
++        last_blocks = it_acct_blocks;
++        last_irqs = it_acct_irqs;
++        last_lookups = it_acct_lookups;
++        last_jc_misses = it_acct_jc_misses;
++        last_jc_flushes = it_acct_jc_flushes;
++        for (int i = 0; i < 4; i++) {
++            last_tb_end[i] = it_acct_tb_end[i];
++        }
++    }
+     for (int k = 0; k < 3; k++) {
+         for (int b = 0; b < 32; b++) {
+             if (it_acct_flagbit[k][b]) {
+-- 
+2.43.0
+

@@ -3,6 +3,21 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.1
+
+**The engine, measured (patch 0042)**
+- **Every figure now also says what happened in the last five seconds, not only since the device started.**
+  The accounting's clock runs from the first dump and no counter is ever reset, so a boot, a first install and
+  ten minutes of idling blur into one number -- and the longer a device runs, the more the beginning hides
+  inside it. Two sessions cannot be compared that way, which is the only thing these numbers are for.
+
+  Each dump carries a second line for its own window: the run and io split, instructions and blocks a second,
+  instructions a block, interrupts a second, the lookups, misses and jump-cache flushes in those five seconds,
+  and the mix of reasons blocks ended. The cumulative line is unchanged, so older logs still read the same way.
+
+  This is what makes testing every version worth doing: boot cost stops contaminating the steady state, so a
+  device's real behaviour can be read off one line regardless of what happened before it.
+
 ## Halcyon DP X
 
 Ten, and from here the numbering follows Apple's: DP X, then 10.1, 10.2, and so on to 1.0. Those point releases
