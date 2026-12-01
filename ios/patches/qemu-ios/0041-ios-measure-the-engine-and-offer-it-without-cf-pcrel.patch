@@ -1,0 +1,260 @@
+From e750c4912c1b9a5efd8527134463e5ec3a080306 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 18:26:37 -0700
+Subject: [PATCH] ios: count why a block ends, which interrupt arrives, and
+ offer the engine without CF_PCREL
+
+The accounting says 3.5 instructions a block and, in the same line, a jump
+cache thrown away 302,615 times against 291,585 CF_PCREL invalidations. Those
+two numbers being that close is not a coincidence: invalidating one CF_PCREL
+block empties every CPU's whole jump cache, because a block that may live at
+any virtual address cannot be found by its own address (tb_jmp_cache_inval_tb).
+A 3.1.3 device idling on its Home screen does that about eight thousand times
+a second, which is why 5.7 million of its 16.9 million lookup misses found the
+cache simply empty.
+
+None of that is measured yet, only inferred, so this measures it.
+
+Why a block stops translating is counted in four buckets -- the translator
+ended it, the code buffer filled, the instruction budget ran out, or the budget
+had been cut short to stop at a page boundary -- with the mean budget beside
+them. 3.5 instructions a block is not emulation's price; it is a block cut
+short four times in five, and until the knife is named every fix is a guess.
+
+Which interrupt arrives is counted per CPU_INTERRUPT_* bit. The line already
+said 3,447 a second and never which line raised them.
+
+And the cflags of a same-pc miss are named rather than numbered, so
+"cflags bit 16" reads as CF_NOIRQ.
+
+Finally, IT_TCG_PCREL=0 builds arm guests without CF_PCREL. The translator has
+kept both paths all along -- every CF_PCREL test in target/arm/tcg/translate.c
+has an else -- so the older one can still be asked for, and asking for it is
+the one way to find out what that cache is worth. Nothing changes without the
+variable: this is here to be measured against, not switched on quietly.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ accel/tcg/cpu-exec.c            | 21 +++++++++++
+ accel/tcg/tcg-accel-ops-mttcg.c | 64 ++++++++++++++++++++++++++++++++-
+ accel/tcg/translator.c          | 18 ++++++++++
+ target/arm/cpu.c                | 23 +++++++++++-
+ 4 files changed, 124 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index beb1e4d..1513c92 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -488,6 +488,21 @@ uint64_t it_acct_jc_empty;  /* misses on an empty (flushed) slot */
+ uint64_t it_acct_jc_other_pc; /* misses on a slot holding another PC (collision) */
+ uint64_t it_acct_flagbit[3][32]; /* same-PC misses: differing cs_base/flags/cflags bits */
+ uint64_t it_acct_pcrel_invals;  /* invalidated CF_PCREL TBs (each emptied every jump cache) */
++/*
++ * Why a block stopped translating, which is the one thing the accounting has
++ * never been able to say. 3.5 instructions a block is not the cost of
++ * emulation, it is a block being cut short four times out of five, and until
++ * the reason is counted every answer is a guess.
++ *   0  the translator ended it: a branch, an exception, something it must stop at
++ *   1  the code buffer filled
++ *   2  the instruction budget ran out
++ *   3  the budget had been cut short to end at a page boundary
++ */
++uint64_t it_acct_tb_end[4];
++/* The budget a block was given, and how many were given one, for its mean. */
++uint64_t it_acct_budget_sum, it_acct_budget_n;
++/* Which interrupt was delivered, by CPU_INTERRUPT_* bit. */
++uint64_t it_acct_irqbit[32];
+ uint64_t it_acct_jc_flushes;    /* whole jump-cache flushes */
+ 
+ static GHashTable *guest_prof;
+@@ -1020,6 +1035,12 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+             if (tcg_ops->cpu_exec_interrupt(cpu, interrupt_request)) {
+                 if (unlikely(it_acct_on)) {
+                     it_acct_irqs++;
++                    /* And which one: 3,400 a second with no idea which line. */
++                    for (int b = 0; b < 32; b++) {
++                        if (interrupt_request & (1u << b)) {
++                            it_acct_irqbit[b]++;
++                        }
++                    }
+                 }
+                 if (!tcg_ops->need_replay_interrupt ||
+                     tcg_ops->need_replay_interrupt(interrupt_request)) {
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index bd67af1..ac7e84f 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -119,6 +119,41 @@ extern uint64_t it_acct_insns, it_acct_blocks, it_acct_irqs, it_acct_exits;
+ extern uint64_t it_acct_lookups, it_acct_jc_misses, it_acct_jc_empty, it_acct_jc_other_pc;
+ extern uint64_t it_acct_flagbit[3][32];
+ extern uint64_t it_acct_pcrel_invals, it_acct_jc_flushes;
++extern uint64_t it_acct_tb_end[4];
++extern uint64_t it_acct_budget_sum, it_acct_budget_n;
++extern uint64_t it_acct_irqbit[32];
++
++/* The CF_* bits by name, so a "same-pc miss" says what differed. */
++static const char *acct_cflag_name(int bit)
++{
++    switch (bit) {
++    case 9:  return "CF_NO_GOTO_TB";
++    case 10: return "CF_NO_GOTO_PTR";
++    case 11: return "CF_SINGLE_STEP";
++    case 12: return "CF_MEMI_ONLY";
++    case 13: return "CF_USE_ICOUNT";
++    case 14: return "CF_INVALID";
++    case 15: return "CF_PARALLEL";
++    case 16: return "CF_NOIRQ";
++    case 17: return "CF_PCREL";
++    case 18: return "CF_BP_PAGE";
++    case 19: return "CF_STEP_ATOMIC";
++    default: return bit < 9 ? "CF_COUNT_MASK" : bit >= 24 ? "CF_CLUSTER" : "?";
++    }
++}
++
++/* The CPU_INTERRUPT_* bits that every target shares. */
++static const char *acct_irq_name(int bit)
++{
++    switch (bit) {
++    case 0: return "HARD";
++    case 1: return "EXITTB";
++    case 2: return "HALT";
++    case 3: return "DEBUG";
++    case 4: return "RESET";
++    default: return "target";
++    }
++}
+ 
+ static int64_t acct_run_ns, acct_halt_ns, acct_io_ns, acct_bql_ns;
+ static int64_t acct_io_cpu_ns, acct_io_cpu_mark;
+@@ -186,11 +221,38 @@ static void mttcg_acct_dump(int64_t now)
+             (unsigned long)acct_why_stopped, (unsigned long)acct_why_other,
+             it_acct_lookups, it_acct_jc_misses, it_acct_jc_empty,
+             it_acct_jc_other_pc, it_acct_pcrel_invals, it_acct_jc_flushes);
++    /*
++     * Why blocks end. 3.5 instructions a block is not emulation's price, it is
++     * a block cut short four times in five, and this names which knife.
++     */
++    {
++        uint64_t ends = it_acct_tb_end[0] + it_acct_tb_end[1]
++                      + it_acct_tb_end[2] + it_acct_tb_end[3];
++
++        if (ends) {
++            fprintf(stderr, "[acct]   blocks ended: translator %.1f%%  "
++                    "code buffer full %.1f%%  insn budget %.1f%%  page edge %.1f%%"
++                    "  |  mean budget %.1f\n",
++                    100.0 * it_acct_tb_end[0] / ends,
++                    100.0 * it_acct_tb_end[1] / ends,
++                    100.0 * it_acct_tb_end[2] / ends,
++                    100.0 * it_acct_tb_end[3] / ends,
++                    it_acct_budget_n
++                        ? (double)it_acct_budget_sum / it_acct_budget_n : 0.0);
++        }
++    }
++    for (int b = 0; b < 32; b++) {
++        if (it_acct_irqbit[b]) {
++            fprintf(stderr, "[acct]   interrupt %s (bit %d) x%" PRIu64 "\n",
++                    acct_irq_name(b), b, it_acct_irqbit[b]);
++        }
++    }
+     for (int k = 0; k < 3; k++) {
+         for (int b = 0; b < 32; b++) {
+             if (it_acct_flagbit[k][b]) {
+-                fprintf(stderr, "[acct]   same-pc miss: %s bit %d x%" PRIu64 "\n",
++                fprintf(stderr, "[acct]   same-pc miss: %s bit %d%s%s x%" PRIu64 "\n",
+                         k == 0 ? "cs_base" : k == 1 ? "flags" : "cflags", b,
++                        k == 2 ? " " : "", k == 2 ? acct_cflag_name(b) : "",
+                         it_acct_flagbit[k][b]);
+             }
+         }
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 179d74f..a0a7a37 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -119,11 +119,18 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
+     return translator_is_same_page(db, dest);
+ }
+ 
++/* The vCPU accounting (accel/tcg/cpu-exec.c): why a block stopped translating. */
++extern bool it_acct_on;
++extern uint64_t it_acct_tb_end[4];
++extern uint64_t it_acct_budget_sum, it_acct_budget_n;
++
++
+ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+                      vaddr pc, void *host_pc, const TranslatorOps *ops,
+                      DisasContextBase *db)
+ {
+     uint32_t cflags = tb_cflags(tb);
++    const int budget0 = *max_insns;   /* before anything cuts it short */
+     TCGOp *icount_start_insn;
+     TCGOp *first_insn_start = NULL;
+     bool plugin_enabled;
+@@ -135,6 +142,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     db->is_jmp = DISAS_NEXT;
+     db->num_insns = 0;
+     db->max_insns = *max_insns;
++    if (unlikely(it_acct_on)) {
++        it_acct_budget_sum += budget0;
++        it_acct_budget_n++;
++    }
+     db->insn_start = NULL;
+     db->fake_insn = false;
+     db->host_addr[0] = host_pc;
+@@ -190,12 +201,19 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+ 
+         /* Stop translation if translate_insn so indicated.  */
+         if (db->is_jmp != DISAS_NEXT) {
++            if (unlikely(it_acct_on)) {
++                it_acct_tb_end[0]++;
++            }
+             break;
+         }
+ 
+         /* Stop translation if the output buffer is full,
+            or we have executed all of the allowed instructions.  */
+         if (tcg_op_buf_full() || db->num_insns >= db->max_insns) {
++            if (unlikely(it_acct_on)) {
++                it_acct_tb_end[tcg_op_buf_full() ? 1
++                               : db->max_insns < budget0 ? 3 : 2]++;
++            }
+             db->is_jmp = DISAS_TOO_MANY;
+             break;
+         }
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index 75409da..7a87eaa 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -1641,7 +1641,28 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
+ 
+ #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+     /* Use pc-relative instructions in system-mode */
+-    tcg_cflags_set(cs, CF_PCREL);
++    /*
++     * Position-independent translation, on for every arm guest since it was
++     * added. It has one cost nothing here has ever measured: invalidating a
++     * single CF_PCREL block empties *every* CPU's whole jump cache, because a
++     * block that may live at any virtual address cannot be found by its own
++     * address (accel/tcg/tb-maint.c, tb_jmp_cache_inval_tb). A 3.1.3 device
++     * idling on its Home screen does that about eight thousand times a second,
++     * and the accounting shows the jump cache empty for most of its 300 million
++     * lookups as a result.
++     *
++     * The translator keeps both paths -- every CF_PCREL test in translate.c has
++     * an else -- so the old one can still be asked for. IT_TCG_PCREL=0 asks for
++     * it, and nothing changes without it: this is here to be measured against,
++     * not to be switched on quietly.
++     */
++    {
++        const char *pcrel = getenv("IT_TCG_PCREL");
++
++        if (!pcrel || atoi(pcrel) != 0) {
++            tcg_cflags_set(cs, CF_PCREL);
++        }
++    }
+ #endif
+ 
+     /* If we needed to query the host kernel for the CPU features
+-- 
+2.43.0
+

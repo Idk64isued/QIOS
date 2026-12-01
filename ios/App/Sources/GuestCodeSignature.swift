@@ -222,55 +222,96 @@ enum MachOSignature {
 
     // MARK: - Rebuilding
 
-    /// Replaces the signature of every slice whose pages no longer match with an ad-hoc one that does.
-    /// Returns how many slices were re-signed; 0 when there was nothing to do or it could not be done.
+    /// Rebuilds the code-page hashes of every CodeDirectory in the file as an ad-hoc signature, in place.
+    /// Returns how many slices were mended; 0 when there was nothing to do or it could not be done.
+    ///
+    /// This is the Mac app's own `Activation.signed`, which has been doing exactly this to guest binaries for
+    /// far longer than any of my attempts. Three things in it that mine did not do, in the order they matter:
+    ///
+    /// 1. **It sets CS_ADHOC.** A CodeDirectory whose flags do not say "ad-hoc" is one the kernel expects a CMS
+    ///    signature to vouch for, and when it cannot be vouched for the pages are refused. Mine wrote flags = 0,
+    ///    which is a signature that claims to be endorsed and is not. That is the likeliest reason three
+    ///    signatures this app read as perfectly valid were all refused at the first page.
+    /// 2. **It rewrites in place and never changes the file's size.** Nothing is rebuilt, nothing moves, the
+    ///    signing allocation stays as it was, and entitlements and special-slot hashes are kept untouched --
+    ///    so there is no layout to get wrong, which is the other half of what I was risking.
+    /// 3. **It mends every CodeDirectory**, not the first one. A modern signature carries two (SHA-1 and
+    ///    SHA-256) and the kernel picks; mending one and leaving the other is a signature that half matches.
+    ///
+    /// The CMS blob goes: it vouched for the old hashes and cannot vouch for these. Its bytes stay where they
+    /// are and are simply no longer listed, which is what keeps the size the same.
     @discardableResult
     nonisolated static func resign(_ url: URL, force: Bool = false) throws -> Int {
         var data = try Data(contentsOf: url)
-        let places = slices(data)
         var done = 0
-        // Back to front: a slice that has to grow moves everything after it, and in a fat binary that would move
-        // the next slice away from the offset its fat header gives. Nothing here grows a fat slice (see below),
-        // but working backwards keeps the offsets this loop reads correct whatever happens.
-        for slice in places.sorted(by: >) {
-            var kind: UInt8?
+        for slice in slices(data).sorted(by: >) {
             guard let command = signatureCommand(data, slice: slice),
-                let at = signatureOffset(data, slice: slice),
-                force || isStale(check(data, slice: slice, signatureAt: at, hashType: &kind))
+                let start = signatureOffset(data, slice: slice)
             else { continue }
-            let was = Int(le32(data, command + 12))
-            let identifier = oldIdentifier(data, signatureAt: at) ?? "halcyon"
-            let entitlements = oldEntitlements(data, signatureAt: at)
-            let made = adHocSignature(
-                over: data[data.startIndex + slice ..< data.startIndex + at],
-                identifier: identifier, entitlements: entitlements)
-            if made.count <= was {
-                // It fits where the old one was, which is the ordinary case: the part being dropped is the CMS
-                // blob that vouched for the old hashes, and it is bigger than anything being added.
-                data.replaceSubrange(
-                    data.startIndex + at ..< data.startIndex + at + was,
-                    with: made + Data(repeating: 0, count: was - made.count))
-            } else if places.count == 1, at + was == data.count {
-                // A thin binary whose signature is the last thing in the file: the file can simply get longer,
-                // and __LINKEDIT, which is the segment the signature sits inside, is told it has.
-                //
-                // Both of those are written in the first page of the file, which is a page the signature hashes.
-                // So they go in first and the signature is made again over what they left -- a signature made
-                // before them would describe a header that no longer exists, which is the very fault this is
-                // here to mend. Its length depends only on how much it covers, and that does not change.
-                write32(&data, command + 12, UInt32(made.count))
-                guard growLinkedit(&data, slice: slice, to: at + made.count) else {
-                    write32(&data, command + 12, UInt32(was))
-                    continue
-                }
-                let again = adHocSignature(
-                    over: data[data.startIndex + slice ..< data.startIndex + at],
-                    identifier: identifier, entitlements: entitlements)
-                guard again.count == made.count else { continue }
-                data.replaceSubrange(data.startIndex + at ..< data.endIndex, with: again)
-            } else {
-                continue   // a fat slice that would have to grow: everything after it would move. Left alone.
+            if !force {
+                var kind: UInt8?
+                guard isStale(check(data, slice: slice, signatureAt: start, hashType: &kind)) else { continue }
             }
+            let size = Int(le32(data, command + 12))
+            guard size >= 12, start + size <= data.count, be32(data, start) == superBlobMagic else { continue }
+            let length = Int(be32(data, start + 4))
+            let count = Int(be32(data, start + 8))
+            guard length >= 12, length <= size, count > 0, count <= (length - 12) / 8 else { continue }
+
+            var kept: [(UInt32, Int)] = []
+            var directories = 0
+            var bad = false
+            for i in 0..<count {
+                let type = be32(data, start + 12 + i * 8)
+                let offset = Int(be32(data, start + 16 + i * 8))
+                guard offset >= 12 + count * 8, offset <= length - 8 else { bad = true; break }
+                let blob = start + offset
+                let blobLength = Int(be32(data, blob + 4))
+                guard blobLength >= 8, blobLength <= length - offset else { bad = true; break }
+                // 0 is the CodeDirectory; 0x1000...0x1005 are the alternates a modern signature carries.
+                if type == 0 || (0x1000...0x1005).contains(type) {
+                    guard blobLength >= 44, be32(data, blob) == codeDirectoryMagic else { bad = true; break }
+                    let hashOffset = Int(be32(data, blob + 16))
+                    let special = Int(be32(data, blob + 24))
+                    let slots = Int(be32(data, blob + 28))
+                    let limit = Int(be32(data, blob + 32))
+                    let hashSize = Int(data[data.startIndex + blob + 36])
+                    let hashType = data[data.startIndex + blob + 37]
+                    let exponent = Int(data[data.startIndex + blob + 39])
+                    guard exponent > 0, exponent <= 20, limit > 0, slice + limit <= start,
+                        (hashType == 1 && hashSize == 20) || (hashType == 2 && hashSize == 32),
+                        hashOffset >= 44 + special * hashSize, hashOffset <= blobLength,
+                        slots <= (blobLength - hashOffset) / hashSize
+                    else { bad = true; break }
+                    let page = 1 << exponent
+                    guard slots == (limit + page - 1) / page else { bad = true; break }
+                    // A scatter layout maps pages differently, so stop before touching anything.
+                    if be32(data, blob + 8) >= 0x0002_0100 {
+                        guard blobLength >= 48, be32(data, blob + 44) == 0 else { bad = true; break }
+                    }
+                    write32be(&data, blob + 12, be32(data, blob + 12) | 2)   // CS_ADHOC
+                    for slot in 0..<slots {
+                        let from = slice + slot * page
+                        let to = slice + min(limit, (slot + 1) * page)
+                        let bytes = Data(data[data.startIndex + from ..< data.startIndex + to])
+                        let digest: [UInt8] = hashType == 1
+                            ? Array(Insecure.SHA1.hash(data: bytes)) : Array(SHA256.hash(data: bytes))
+                        let at = blob + hashOffset + slot * hashSize
+                        data.replaceSubrange(
+                            data.startIndex + at ..< data.startIndex + at + hashSize, with: digest.prefix(hashSize))
+                    }
+                    directories += 1
+                }
+                // 0x10000 is the CMS wrapper: it vouched for the hashes that were there and cannot vouch for
+                // these, so it stops being listed. Its bytes stay put, which is what keeps the size the same.
+                if type != 0x10000 { kept.append((type, offset)) }
+            }
+            guard !bad, directories > 0, kept.contains(where: { $0.0 == 0 }) else { continue }
+            for i in 0..<count {
+                write32be(&data, start + 12 + i * 8, i < kept.count ? kept[i].0 : 0)
+                write32be(&data, start + 16 + i * 8, i < kept.count ? UInt32(kept[i].1) : 0)
+            }
+            write32be(&data, start + 8, UInt32(kept.count))
             done += 1
         }
         guard done > 0 else { return 0 }
@@ -294,128 +335,19 @@ enum MachOSignature {
         return found
     }
 
-    /// The blob of the given kind inside the SuperBlob at `base`, whole, with its own header.
-    private static func blob(_ data: Data, at base: Int, magic: UInt32) -> Data? {
-        guard be32(data, base) == superBlobMagic else { return nil }
-        let count = Int(be32(data, base + 8))
-        guard count > 0, count <= 64 else { return nil }
-        for i in 0..<count {
-            let start = base + Int(be32(data, base + 12 + i * 8 + 4))
-            guard be32(data, start) == magic else { continue }
-            let length = Int(be32(data, start + 4))
-            guard length >= 8, start + length <= data.count else { return nil }
-            return data[data.startIndex + start ..< data.startIndex + start + length]
-        }
-        return nil
-    }
-
-    /// The identifier the old CodeDirectory named, so the new one can say the same thing.
-    private static func oldIdentifier(_ data: Data, signatureAt base: Int) -> String? {
-        guard let cd = blob(data, at: base, magic: codeDirectoryMagic) else { return nil }
-        let bytes = [UInt8](cd)
-        let offset = Int(be32(cd, 20))
-        guard offset > 0, offset < bytes.count else { return nil }
-        var end = offset
-        while end < bytes.count, bytes[end] != 0 { end += 1 }
-        return String(bytes: bytes[offset..<end], encoding: .utf8)
-    }
-
-    /// The entitlements the app was signed with, carried across unread. An app that had none gets none.
-    private static func oldEntitlements(_ data: Data, signatureAt base: Int) -> Data? {
-        guard let ents = blob(data, at: base, magic: 0xFADE_7171), ents.count > 8 else { return nil }
-        return Data(ents.dropFirst(8))
-    }
-
-    /// An ad-hoc signature over `image`, laid out as `ldid -S` lays one out and as build.py makes the helpers':
-    /// a SuperBlob of a CodeDirectory (SHA-1 of each 4 KiB page, and of the entitlements and requirements in
-    /// their special slots), an empty requirements set, and the entitlements.
-    private static func adHocSignature(over image: Data, identifier: String, entitlements: Data?) -> Data {
-        func be(_ values: [UInt32]) -> Data {
-            var out = Data()
-            for v in values { out.append(contentsOf: [UInt8(v >> 24 & 0xFF), UInt8(v >> 16 & 0xFF),
-                                                      UInt8(v >> 8 & 0xFF), UInt8(v & 0xFF)]) }
-            return out
-        }
-        func sha1(_ d: Data) -> Data { Data(Insecure.SHA1.hash(data: d)) }
-
-        // Entitlements only if the app had them. Adding an empty set where there was none would make this
-        // signature bigger than the one it replaces, which is the one case that cannot be written back in place.
-        let ents = entitlements.map { be([0xFADE_7171, UInt32(8 + $0.count)]) + $0 }
-        let reqs = be([0xFADE_0C01, 12, 0])
-        var ident = Data(identifier.utf8); ident.append(0)
-
-        let page = 4096
-        var pages: [Data] = []
-        var at = 0
-        while at < image.count {
-            let to = min(at + page, image.count)
-            pages.append(Data(image[image.startIndex + at ..< image.startIndex + to]))
-            at = to
-        }
-        // Slots -5 to -1: entitlements, application, resource directory, bundle, requirements. Only the two this
-        // signature has anything to say about are filled in; the rest are the zeroes that mean "not present".
-        var special = [Data](repeating: Data(repeating: 0, count: 20), count: 5)
-        if let ents { special[0] = sha1(ents) }   // -5
-        special[3] = sha1(reqs)                   // -2
-        var hashes = Data()
-        for s in special { hashes += s }
-        for p in pages { hashes += sha1(p) }
-
-        let headerLength = 44
-        let identOffset = headerLength
-        let hashOffset = identOffset + ident.count + 5 * 20
-        let length = hashOffset + 20 * pages.count
-        var cd = be([codeDirectoryMagic, UInt32(length), 0x0002_0001, 0,
-                     UInt32(hashOffset), UInt32(identOffset), 5, UInt32(pages.count), UInt32(image.count)])
-        cd.append(contentsOf: [20, 1, 0, 12])   // hash size, SHA-1, no platform, 4 KiB pages
-        cd += be([0])                           // spare2
-        cd += ident + hashes
-
-        var blobs: [(UInt32, Data)] = [(0, cd), (2, reqs)]
-        if let ents { blobs.append((5, ents)) }
-        var index = Data(), payload = Data()
-        let first = 12 + 8 * blobs.count
-        for (kind, body) in blobs {
-            index += be([kind, UInt32(first + payload.count)])
-            payload += body
-        }
-        var out = be([superBlobMagic, UInt32(12 + index.count + payload.count), UInt32(blobs.count)])
-            + index + payload
-        out += Data(repeating: 0, count: (16 - out.count % 16) % 16)
-        return out
-    }
-
-    /// Tells __LINKEDIT, the segment a signature lives at the end of, that the file now reaches `end`.
-    private static func growLinkedit(_ data: inout Data, slice: Int, to end: Int) -> Bool {
-        // A 64-bit slice is an arm64 one and nothing emulated here runs those, so only LC_SEGMENT is handled.
-        guard le32(data, slice) == machoMagic32 else { return false }
-        // Found first and written afterwards: the search reads the same buffer the write changes.
-        var segment: Int?
-        loadCommands(data, slice: slice) { kind, at in
-            guard kind == 0x01, segment == nil else { return }   // LC_SEGMENT
-            let name = data[data.startIndex + at + 8 ..< data.startIndex + at + 24]
-            if String(decoding: name.prefix { $0 != 0 }, as: UTF8.self) == "__LINKEDIT" { segment = at }
-        }
-        guard let at = segment else { return false }
-        let fileOffset = Int(le32(data, at + 32))
-        let size = UInt32(max(0, end - fileOffset))
-        write32(&data, at + 28, size)   // vmsize
-        write32(&data, at + 36, size)   // filesize
-        return true
-    }
-
     /// Whether a state is one the kernel will refuse.
     private static func isStale(_ state: State) -> Bool {
         if case .stale = state { return true }
         return false
     }
 
-    private static func write32(_ data: inout Data, _ offset: Int, _ value: UInt32) {
+    private static func write32be(_ data: inout Data, _ offset: Int, _ value: UInt32) {
         guard offset >= 0, offset + 4 <= data.count else { return }
         let i = data.startIndex + offset
-        data[i] = UInt8(value & 0xFF)
-        data[i + 1] = UInt8((value >> 8) & 0xFF)
-        data[i + 2] = UInt8((value >> 16) & 0xFF)
-        data[i + 3] = UInt8((value >> 24) & 0xFF)
+        data[i] = UInt8((value >> 24) & 0xFF)
+        data[i + 1] = UInt8((value >> 16) & 0xFF)
+        data[i + 2] = UInt8((value >> 8) & 0xFF)
+        data[i + 3] = UInt8(value & 0xFF)
     }
+
 }

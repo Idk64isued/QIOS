@@ -344,9 +344,40 @@ extension GuestAgent {
         // icon is tapped, so this asks nothing of the device it is not already being asked.
         if major <= 3, !executable.isEmpty {
             let binary = appPath + "/" + executable
+            // First: is what landed the same as what was sent?
+            //
+            // Air Hockey arrived already signed with SHA-1 and its pages already matched -- the best possible
+            // case -- was signed again here anyway, and the kernel still refused its very first page. Both of
+            // those signatures were checked against the copy in this phone's temporary folder, and the kernel
+            // checks the copy on the device. If those two are not the same bytes, every signature finding so far
+            // has been about the wrong file, which would explain a run of conclusions that each looked sound and
+            // each turned out to be wrong.
+            //
+            // So the binary is read back off the device and compared. It costs one download of a few megabytes,
+            // once, on the versions where this matters.
+            if major <= 2, let local = try? Data(contentsOf: bundle.appendingPathComponent(executable)) {
+                if let landed = await getFile(binary) {
+                    if landed == local {
+                        log("\(display)\u{2019}s binary on the device is byte-for-byte what was sent "
+                            + "(\(landed.count) bytes), so its signature is the one this app checked.")
+                    } else {
+                        log("\(display)\u{2019}s binary on the device is NOT what was sent: \(local.count) bytes "
+                            + "went, \(landed.count) came back"
+                            + (landed.count == local.count ? ", same length but different contents" : "")
+                            + ". Every signature finding so far has been about the copy here, not the one the "
+                            + "kernel reads \u{2014} this is the fault.")
+                    }
+                } else {
+                    log("\(display)\u{2019}s binary could not be read back off the device to check what landed.")
+                }
+            }
             // Where the kernel's own console has got to, so only what this probe causes is read back afterwards.
             let mark = Self.serialLength()
             let probe = await run([binary], timeout: 8)
+            // The console is a file the emulator writes as it goes; a line written at the instant of the kill can
+            // still be in flight when the probe gives up. DP 9 read it immediately and saw nothing, while the
+            // console did in the end carry exactly the refusal it was looking for.
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             let refused = Self.serialSaid("INVALID PAGE", after: mark)
             if refused {
                 log("\(display)\u{2019}s binary was refused by the kernel: its console says CODESIGNING ... "
@@ -366,6 +397,45 @@ extension GuestAgent {
                 // after each one. Now the console is read, and when it says nothing either way, so does this.
                 log("\(display)\u{2019}s binary did not answer in 8 seconds and the kernel console says nothing "
                     + "about it, so this says nothing either: it may be running, it may be stuck.")
+            }
+        }
+
+        // 5d. A control, because every reading of 5c so far has been of one thing with nothing to compare it to.
+        //
+        // `lt-mkdirs` is a program this device is known to run: it is ad-hoc signed with SHA-1 by build.py, it
+        // lives in /usr/local/bin, and every folder in this install was made by it minutes ago. Copy that exact
+        // file into the app's own folder and run it from there. Two outcomes, pointing opposite ways:
+        //
+        //   it runs       -- a signed program is fine inside an app container, so whatever the kernel objects to
+        //                    is in the app's own binary and not in where it sits or who owns it.
+        //   it is refused -- the same bytes that work in /usr/local/bin are refused here, so the objection is to
+        //                    the place, not the program, and no amount of re-signing an app will ever help.
+        //
+        // The second would explain everything at a stroke: three signatures judged sound, all three refused.
+        if major <= 2, !appPath.isEmpty {
+            let control = appPath + "/ltm-control"
+            if let helper = await getFile(helperPath), await putData(helper, guestPath: control, mode: "0755") {
+                let mark = Self.serialLength()
+                // The folder it is asked to make goes in /tmp, not in the bundle: lt-mkdirs makes a directory,
+                // and `unlink` cannot take one away again, so one left here would stay inside the app for good.
+                let ran = await run([control, String(uid), String(gid), "/tmp/ltm-control-made"], timeout: 10)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                let refused = Self.serialSaid("INVALID PAGE", after: mark)
+                if refused {
+                    log("Control: lt-mkdirs, the signed program this device has been running all along, is "
+                        + "refused by the kernel when it sits inside the app\u{2019}s folder. So the objection is "
+                        + "to where the program is, not to the program \u{2014} re-signing an app cannot fix that.")
+                } else if let ran, ran.status == 0 {
+                    log("Control: lt-mkdirs runs from inside the app\u{2019}s folder (exit 0). A signed program is "
+                        + "fine there, so whatever the kernel objects to is in the app\u{2019}s own binary.")
+                } else {
+                    log("Control: lt-mkdirs inside the app\u{2019}s folder answered "
+                        + (ran.map { "exit \($0.status)" } ?? "nothing") + ", and the console said nothing. "
+                        + "Inconclusive.")
+                }
+                _ = await unlink(path: control)
+            } else {
+                log("Control: couldn\u{2019}t place lt-mkdirs inside the app\u{2019}s folder to compare against.")
             }
         }
 

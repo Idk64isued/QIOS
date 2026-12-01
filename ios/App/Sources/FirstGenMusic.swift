@@ -36,6 +36,7 @@ enum FirstGenMusic {
             bytes: UInt32,
             milliseconds: UInt32,
             mediaType: UInt32 = Self.audio,
+            sampleRate: UInt32 = 44100,
             artist: String? = nil,
             album: String? = nil,
             genre: String? = nil,
@@ -47,6 +48,7 @@ enum FirstGenMusic {
             self.location = location
             self.fileType = fileType
             self.kind = kind
+            self.sampleRate = sampleRate
             self.bytes = bytes
             self.milliseconds = milliseconds
             self.mediaType = mediaType
@@ -64,6 +66,9 @@ enum FirstGenMusic {
         public var fileType: String
         /// The file kind's words: "MPEG audio file".
         public var kind: String
+        /// What the file is sampled at. iTunes writes the file's own rate here; this was 44100 whatever the file
+        /// was, which is a lie told to the one part of the device that has to decode it.
+        public var sampleRate: UInt32
         public var bytes: UInt32
         public var milliseconds: UInt32
         /// libgpod's ITDB_MEDIATYPE: 1 audio, 2 movie, 0x20 music video, 0x40 TV show.
@@ -201,7 +206,7 @@ enum FirstGenMusic {
         put(stamp, at: 0x20)
         put(track.bytes, at: 0x24)
         put(track.milliseconds, at: 0x28)
-        put(UInt32(44100) << 16, at: 0x3C)
+        put(track.sampleRate << 16, at: 0x3C)
         put(stamp, at: 0x68)  // added
         put(track.persistentID, at: 0x70)
         put(track.persistentID, at: 0xA8)
@@ -444,6 +449,7 @@ extension GuestAgent {
             "kind": kind,
             "marker": marker,
             "bytes": NSNumber(value: bytes),
+            "rate": NSNumber(value: UInt32(clamping: (tags["sample_rate"] as? Int) ?? 44100)),
             "ms": NSNumber(value: UInt32(clamping: Int((tags["duration_ms"] as? Double) ?? 0))),
         ])
 
@@ -464,6 +470,7 @@ extension GuestAgent {
                 kind: (entry["kind"] as? String) ?? "MPEG audio file",
                 bytes: (entry["bytes"] as? NSNumber)?.uint32Value ?? 0,
                 milliseconds: (entry["ms"] as? NSNumber)?.uint32Value ?? 0,
+                sampleRate: (entry["rate"] as? NSNumber)?.uint32Value ?? 44100,
                 artist: text("artist"), album: text("album"), genre: text("genre")
             )
         }

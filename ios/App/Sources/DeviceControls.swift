@@ -137,6 +137,8 @@ final class DeviceControls: ObservableObject {
     /// Calls this machine turned out not to have (the 1G boards have no battery or USB-attach property). Asked
     /// once, then left alone, so the log isn't filled with the same refusal.
     private var unsupported: Set<String> = []
+    /// Counts the polls, so the power state is re-asserted on some of them rather than all.
+    private var powerTicks = 0
     private var pasteboardSerial: UInt64 = 0
     private let motion = CMMotionManager()
     /// This phone's location as the device's GPS fix (Settings › Location), on boards with a receiver (the 3GS).
@@ -165,6 +167,10 @@ final class DeviceControls: ObservableObject {
         hasBooted = false
         vibratorPulses = 0
 
+        // What one machine could not do says nothing about the next. This set used to be filled in once and kept
+        // for the life of the app, so a device without a charger line (or one asked before it had one) left the
+        // charger and the battery switched off for every device opened afterwards.
+        unsupported.removeAll()
         UIDevice.current.isBatteryMonitoringEnabled = true
         applyPowerState()
         if passMotion { startMotion() }
@@ -194,6 +200,14 @@ final class DeviceControls: ObservableObject {
 
     private func poll() {
         guard let qemu else { return }
+
+        // The charger is told to the machine, and the machine forgets: it is asked once at start, before the
+        // guest has a USB stack to hear it, and again from the setting's switch -- which is why the only way to
+        // get a charger to show up was to turn the setting off and on again after the device had booted. A reset
+        // loses it too, and this app restarts devices by itself now. So it is simply said again, twice a second.
+        // Each call sets one line and returns; saying it to a machine that already agrees costs nothing.
+        powerTicks += 1
+        if powerTicks % 2 == 0 { applyPowerState() }
 
         if let sleeping = qemu.displaySleeping?() {
             // A dark panel before the OS is up is a device still booting, not one asleep — the iPhone 4's boot is
@@ -263,10 +277,14 @@ final class DeviceControls: ObservableObject {
     /// A cable and a high-power port. iOS reports "external power" and stops idle-sleeping when it sees one, which
     /// is also what keeps a device awake while you are looking at it.
     func applyPowerState() {
-        if !unsupported.contains("usb"), let connect = qemu?.usbConnection, !connect(reportCharger) {
+        // A no from a machine that has not booted yet means "not yet", not "never": the device models these calls
+        // reach are built as the guest comes up. Writing that down as unsupported is how a device could end up
+        // with the charger switched off for good because it was asked a second too early.
+        let believable = hasBooted
+        if !unsupported.contains("usb"), let connect = qemu?.usbConnection, !connect(reportCharger), believable {
             unsupported.insert("usb")
         }
-        if !unsupported.contains("charger"), let charger = qemu?.usbCharger, !charger(reportCharger) {
+        if !unsupported.contains("charger"), let charger = qemu?.usbCharger, !charger(reportCharger), believable {
             unsupported.insert("charger")
         }
     }

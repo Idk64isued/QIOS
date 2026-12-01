@@ -3,6 +3,126 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon DP X
+
+Ten, and from here the numbering follows Apple's: DP X, then 10.1, 10.2, and so on to 1.0. Those point releases
+are the CPU arc -- the engine is the main work now -- with everything else carrying on beside it.
+
+
+**The engine, measured (patch 0041)**
+- **Why a block stops translating is counted.** 3.5 instructions a block is not what emulation costs; it is a
+  block cut short four times in five, and nothing has ever said by what. Four buckets now: the translator ended
+  it, the code buffer filled, the instruction budget ran out, or the budget had been cut short to stop at a page
+  boundary -- with the mean budget beside them.
+
+- **Which interrupt arrives is counted.** The line has said 3,447 a second for weeks and never which line raised
+  them.
+
+- **And the flags are named.** "same-pc miss: cflags bit 16" now reads `CF_NOIRQ`.
+
+- **One experiment, behind a switch.** The accounting says the jump cache is thrown away 302,615 times against
+  291,585 CF_PCREL invalidations. Those being that close is not chance: invalidating a single CF_PCREL block
+  empties *every* CPU's whole jump cache, because a block that may live at any virtual address cannot be found by
+  its own address. A device idling on its Home screen does that about eight thousand times a second -- which is
+  why 5.7 million of its 16.9 million lookup misses found the cache simply empty.
+
+  `IT_TCG_PCREL=0` builds arm guests without it. The translator has kept both paths all along, so the older one
+  can still be asked for, and asking is the only way to find out what that cache is worth. Nothing changes
+  without the variable.
+
+  It is a switch you can reach: **Settings > Faster block lookup**, off by default, with the usual warning -- it
+  touches the part that runs the device's own instructions, nobody has ever run these devices that way, and if
+  something misbehaves or will not boot, turn it off. Reports say whether it was on.
+
+  All 41 patches apply in order to the pinned tree, checked.
+
+**Fixed**
+- **The charger never showed up unless the switch was turned off and on again.** Three holes, all in the same
+  few lines. The machine is told about the charger once when it starts -- before the guest has a USB stack to
+  hear it -- and after that only when the setting's switch moves, which is why toggling it was the only thing
+  that ever worked. A reset loses it as well, and this app restarts devices by itself now. And a no from a
+  machine that has not booted yet was written down as "this device cannot do that", permanently, for every
+  device opened afterwards in the same session, because the set that records it was never cleared.
+
+  So: the set is cleared for each machine, a refusal is only believed once the guest is up, and the charger is
+  simply said again twice a second. Each call sets one line and returns; saying it to a machine that already
+  agrees costs nothing.
+
+**Taken from upstream**
+- **The signature is rebuilt the way the Mac app has always rebuilt one.** LightTouchMac's latest is almost all
+  Linux and Windows frontends, which are no use here -- but `FirmwareKit`'s `Activation.signed` is, and it has
+  been doing exactly this job on guest binaries for far longer than any of my attempts this week. Three things
+  it does that mine did not, in the order they matter:
+
+  1. **It sets `CS_ADHOC`.** A CodeDirectory whose flags do not say "ad-hoc" is one the kernel expects a CMS
+     signature to vouch for, and when nothing can vouch for it the pages are refused. Mine wrote flags = 0 --
+     a signature that claims to be endorsed and is not. That is the likeliest reason three signatures this app
+     read as perfectly valid were refused at the first page anyway.
+  2. **It rewrites in place and never changes the file's size.** Nothing is rebuilt, nothing moves, the signing
+     allocation stays as it was, and entitlements and special-slot hashes are kept untouched. There is no layout
+     left to get wrong, which was the other half of what I was risking.
+  3. **It mends every CodeDirectory, not the first.** A modern signature carries two, SHA-1 and SHA-256, and the
+     kernel picks; mending one and leaving the other is a signature that half matches.
+
+  The CMS blob is dropped from the index, since it vouched for the hashes that were there and cannot vouch for
+  these; its bytes stay put, which is what keeps the size the same. Checked against a real signed binary mended,
+  a fat one mended, a healthy one left alone, the ad-hoc flag set, entitlements and identifier kept, and the
+  length unchanged in every case.
+
+**Changed**
+- **The installed binary is read back off the device and compared with the one that was sent.**
+
+  Air Hockey is the case that forces this. It arrived already signed with SHA-1 and its pages already matched --
+  the best possible case, and the one where every theory so far says it should run. It was signed again here
+  anyway, and the device's console still says:
+
+      it_agent[47] Container: /private/var/mobile/Applications/7D67F8FD-...
+      CODESIGNING: vm_fault_enter(0x1000): ... *** INVALID PAGE ***
+
+  7D67F8FD is Air Hockey. Page 0 refused, as before. That kills the SHA-256 explanation, and it kills the
+  decrypted-app explanation too: nothing was wrong with this signature by any measure available here.
+
+  Which leaves the measurement. Every signature finding so far has been made against the copy in this phone's
+  temporary folder, and the kernel checks the copy on the device. If those are not the same bytes, each of those
+  findings has been about the wrong file -- which would explain a run of conclusions that each looked sound and
+  each turned out to be wrong. So the binary is now fetched back after the install and compared, byte for byte,
+  and the log says plainly whether what landed is what was sent.
+
+- **And a control, because every reading so far has been of one thing with nothing to compare it to.**
+
+  `lt-mkdirs` is a program this device is known to run: ad-hoc signed with SHA-1 by the same code that signs the
+  apps now, living in /usr/local/bin, and every folder in an install is made by it minutes beforehand. The install
+  now copies that exact file into the app's own folder and runs it from there. Two outcomes, pointing opposite
+  ways: if it runs, a signed program is fine inside an app container and the objection is to the app's own binary;
+  if it is refused, the same bytes that work elsewhere are refused *there*, the objection is to the place rather
+  than the program, and no amount of re-signing an app could ever have helped.
+
+  The second would explain the whole run at a stroke -- three signatures judged sound by three different
+  measures, all three refused.
+
+  This is the lesson from the iOS 4-6 fight, applied earlier. What eventually broke that one open was not another
+  theory about iOS 6: it was noticing that 4 and 5 worked, with the same helper, the same options and the same
+  staging path, which disproved six suspects at once. A working case is worth more than any amount of reasoning
+  about the broken one, and until now this has had none.
+
+**Fixed, from a read-through rather than a report**
+- **The audio format is read, written down, and the unplayable refused.** Nothing transcodes: a file is copied to
+  the device exactly as it stands, so whatever a modern phone hands over reaches a 2008 decoder untouched. The
+  format was never even looked at. It is now -- codec, sample rate, channels -- and anything past 48 kHz or two
+  channels is refused with a sentence saying so, because that cannot play on this hardware and sending it only
+  means finding out from a Music app that falls over. This is a candidate for "We Major" crashing Music and
+  nothing else did: the database said every song was 44.1 kHz stereo whatever it really was.
+
+- **And the database now says the file's real sample rate.** It said 44100 for everything, which is a lie told to
+  the one part of the device that has to decode it.
+
+- **The control tidies up after itself.** `lt-mkdirs` makes a directory, and the agent cannot remove one, so the
+  folder it is asked to make goes in /tmp rather than inside the app bundle, where it would have stayed for good.
+
+- **The console is given a moment before it is read.** DP 9's probe looked the instant the spawn gave up and
+  reported the console silent; the console did carry the refusal. Two seconds, and the question gets a real
+  answer.
+
 ## Halcyon DP 9
 
 **Fixed**

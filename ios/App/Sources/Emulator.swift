@@ -141,6 +141,9 @@ final class Emulator: ObservableObject {
             LTMLog.note("args \(argv.joined(separator: " "))")
             // Optional: skip the renderer's per-call GL error checks (each one makes the GPU driver catch up).
             if UserDefaults.standard.bool(forKey: "fastGL") { setenv("IT_GLES_STRICT", "0", 1) }
+            // Settings > Faster block lookup: translate arm guests without CF_PCREL, so that throwing one piece
+            // of translated code away stops emptying the whole jump cache (patch 0041).
+            if UserDefaults.standard.bool(forKey: "noPCREL") { setenv("IT_TCG_PCREL", "0", 1) }
             // Graphics capture: one frame of draws traced every ten seconds, with the frame and every offscreen render
             // target written beside it (four slots, reused), for the report to carry. The environment outlives a boot
             // in this process, so a capture switched off has to be taken back out, not just left unset.

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import ImageIO
 import MediaPlayer
 import SwiftUI
@@ -46,7 +47,31 @@ enum MusicImport {
         guard try await !asset.load(.hasProtectedContent) else {
             throw GuestAgent.InstallFailure(message: "\(source.lastPathComponent) is copy-protected, so it can\u{2019}t be copied.")
         }
+        // What the audio actually is. Nothing here transcodes -- the file is copied to the device as it stands --
+        // so a file these devices cannot decode reaches a 2008 Music app untouched, and what that app does about
+        // it is its own business. Reading the format costs nothing and turns "Music just crashes" into a sentence
+        // naming the reason.
         var (properties, cover) = try await tags(of: asset)
+        if let track = try await asset.loadTracks(withMediaType: .audio).first,
+            let description = try await track.load(.formatDescriptions).first {
+            let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
+            let rate = basic.map { Int($0.mSampleRate.rounded()) } ?? 0
+            let channels = basic.map { Int($0.mChannelsPerFrame) } ?? 0
+            let codec = CMFormatDescriptionGetMediaSubType(description)
+            let name = String(decoding: (0..<4).reversed().map { UInt8((codec >> (8 * UInt32($0))) & 0xFF) },
+                              as: UTF8.self)
+            if rate > 0 { properties["sample_rate"] = rate }
+            if channels > 0 { properties["channels"] = channels }
+            properties["codec"] = name.trimmingCharacters(in: .whitespaces)
+            // The hardware these devices have decodes up to 48 kHz and two channels. Past that nothing can play
+            // it, and sending it anyway only means finding out from a Music app that falls over.
+            if rate > 48000 || channels > 2 {
+                throw GuestAgent.InstallFailure(
+                    message: "\(source.lastPathComponent) is \(rate) Hz, \(channels) channel"
+                        + (channels == 1 ? "" : "s") + ". These devices play up to 48 kHz in stereo, so it would "
+                        + "not play. Convert it first and add it again.")
+            }
+        }
         properties["filename"] = audio.lastPathComponent
         properties["duration_ms"] = duration * 1000
         let title = properties["title"] as? String ?? source.deletingPathExtension().lastPathComponent

@@ -31,6 +31,7 @@ struct DeviceSettingsView: View {
     @AppStorage("keepState") private var keepState = true
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("homeInterface") private var homeInterface = HomeInterface.classic.rawValue
+    @AppStorage("noPCREL") private var noPCREL = false
     @AppStorage("passBattery") private var passBattery = true
     @AppStorage("reportCharger") private var reportCharger = true
     @AppStorage("mirrorVibration") private var mirrorVibration = true
@@ -233,6 +234,9 @@ struct DeviceSettingsView: View {
                     toggle("Animated characters", "Experimental. For games whose people move oddly.",
                            detail: "Some games of this era animate characters by giving every point of a model a few bones and letting the graphics chip blend between them. No graphics system this runs on has that feature, so until now those calls were ignored and such models drew wrong \u{2014} or the game gave up and closed.\n\nWith this on the blending is done in software instead. It is experimental and it is new, so it may look wrong before it looks right.\n\nOne thing to know: Monopoly currently works *because* this is off \u{2014} it asks whether the feature exists, hears no, and uses a simpler path. Turning this on moves it onto the new code. If Monopoly stops working, turn it back off. Takes effect on the next boot.",
                            isOn: $matrixPalette)
+                    toggle("Faster block lookup", "Experimental. May make everything quicker. Next boot.",
+                           detail: "The emulator keeps a small table of where it put each piece of translated code, so the next time that code runs it does not have to go looking. Every device throws that whole table away about eight thousand times a second, and most of the time it looks something up the table is empty.\n\nThe reason is a translation mode that lets a piece of code sit at any address. It buys very little here and it costs the table: a piece of code that could be anywhere cannot be found by its address, so when one piece is thrown out, all of them are.\n\nThis turns that mode off. The engine has always had both ways of working and this asks for the older one. It is experimental, it touches the part that runs the device\u{2019}s own instructions, and nobody has run it this way before \u{2014} so if a device misbehaves or will not boot, turn it back off. Takes effect on the next boot.",
+                           isOn: $noPCREL)
                     toggle("Verbose boot", "Kernel messages instead of the logo.",
                            detail: "The kernel\u{2019}s messages scroll on the device\u{2019}s screen instead of the Apple logo, so a slow or stuck boot shows where it is. Takes effect on the next boot.",
                            isOn: $verboseBoot)
