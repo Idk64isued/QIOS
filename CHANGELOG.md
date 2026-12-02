@@ -3,6 +3,71 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.2
+
+The first measurements came back, and two of them were wrong because of how they were taken. Both are fixed here,
+and one finding stands on its own.
+
+**What the first numbers actually said**
+- Blocks end because **the translator decided** -- 99% of them, on every device measured, at three instructions a
+  block against a budget of 510. The budget, the code buffer and the page edges account for nothing. So the
+  short blocks are not the engine running out of room; they are the guest's own code, or something in the arm
+  translator that stops far more often than it needs to.
+- The jump-cache flush storm was not there this time: single digits a window rather than eight thousand a second.
+  Worth knowing before anything is done about CF_PCREL.
+
+**From the sixteen logs**
+- **The iPod touch 2G's audio decoder is failing, and that is why iPhone OS 2 has no music** (patch 0045). The
+  2.2.1 log carries `AMC: DMA decode failed` **283 times**, and AMC is the S5L8720's audio media codec -- the
+  file's own header says it is on the path of every sound the system plays. The lock sound still works because
+  that is raw PCM and never goes near it; anything that has to be decoded does. No other device in the set
+  prints this once.
+
+  The function has six ways to give up and printed one word for all of them. Each now says which, once, and
+  again only when the reason changes.
+
+- **The scaler refuses transfers on 3.2 and 4.3.5** -- `scaler: unsupported or invalid transfer 6 -> 1` -- up to
+  39 times in a session. Noted rather than fixed: it has not been tied to a symptom yet, but it is the kind of
+  line that turns out to be behind a black preview.
+
+**Fixed**
+- **"insn/blk" was not measuring what its name says, and sixteen devices nearly bought a wrong conclusion**
+  (patch 0044). Instructions and blocks are both counted in the execution loop, just before a block is entered
+  -- so a block reached by a chain, or by a goto_ptr that hit in the jump cache, is never counted at all. The
+  figure is really *instructions executed per time execution fell out of the chain*. Every device from iPhone OS
+  1.0 to iOS 7.1.2 reads 2.0 to 3.1, which says execution leaves the chain every two or three instructions. It
+  does not say blocks are three instructions long, which is what it looks like it says and what I was about to
+  report. The translator now counts what it actually produced, and the line says plainly which is which.
+
+- **The interrupt names were wrong.** The table was indexed by bit number and filled in with the bit values, so a
+  log reading `RESET x42691` was really arm's FIQ line and `EXITTB x270030` was the ordinary IRQ. An iPhone 4 on
+  6.1.3 takes about 2,300 interrupts a second, two thirds IRQ and the rest FIQ -- not forty thousand resets.
+
+- **"The translator ended it" is broken down by what ended it** (patch 0043): branches, dynamic jumps, exception
+  returns, system-register writes, WFI and the rest, by name. One bucket holding 99% of the answer is not an
+  answer, and three instructions a block is the biggest number in the engine's accounting.
+
+- **The app probe gave up too early, again.** The kernel's refusal *was* in the console -- about twelve seconds
+  after the app was started, because the main binary's first page is only checked when dyld finally jumps to it,
+  and dyld on a 0.2 Minsn/s device takes a while to get there. The eight-second probe gave up first and read a
+  console that had nothing in it yet. Twenty-five seconds now, and five to settle.
+
+**The finding that stands**
+- **It is not the file, and it is not where the file is.** The binary on the device is byte-for-byte what was
+  sent. `lt-mkdirs` -- signed exactly the same way -- runs from inside the app's own folder, with the same
+  sandbox profile, and exits 0. The signature matched before it was replaced and matches after. And the app is
+  still refused at its first page.
+
+  One difference is left: `lt-mkdirs` is static and entered straight from the kernel; an app is dynamically
+  linked and reached through dyld. So there is a second control now -- `lt-notify`, this app's own dynamically
+  linked helper, signed the same way, run from the same folder. On every iPhone OS 2 install it has answered
+  with nothing at all, which is exactly what a program killed before its first instruction looks like. If it is
+  refused too, this was never about apps.
+
+**Also**
+- **The charger says what it did.** "It never shows up" and "it was never asked for" have read identically in
+  every log so far. Now the log says which, once, when it changes.
+
 ## Halcyon 10.1
 
 **The engine, measured (patch 0042)**

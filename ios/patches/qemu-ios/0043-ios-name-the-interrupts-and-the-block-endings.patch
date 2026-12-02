@@ -1,0 +1,163 @@
+From f4f8b56e66f8bcfbc89fe5580f6c2d0684ad688e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 22:03:38 -0700
+Subject: [PATCH] ios: name the interrupts correctly, and say what the
+ translator ended a block with
+
+Two corrections and one new count, all from the first real measurements.
+
+The interrupt table was indexed by bit number and filled in with the bit
+values, so every name was wrong: a log reading "RESET x42691" was the arm FIQ
+line and "EXITTB x270030" was the ordinary IRQ. An iPhone 4 on 6.1.3 takes
+about 2,300 interrupts a second, two thirds IRQ and the rest FIQ, and the old
+table said it was resetting forty thousand times.
+
+And "the translator ended it" turned out to be 99% of all block ends on every
+device measured, at three instructions a block against a budget of 510. One
+bucket holding 99% of the answer is not an answer, so the DisasContextBase's
+is_jmp is counted too, by name: branches, dynamic jumps, exception returns,
+system-register writes, WFI and the rest. Three instructions a block is the
+single biggest number in the engine's accounting and this is the line that
+should explain it.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ accel/tcg/cpu-exec.c            |  2 ++
+ accel/tcg/tcg-accel-ops-mttcg.c | 63 +++++++++++++++++++++++++++++----
+ accel/tcg/translator.c          |  8 +++++
+ 3 files changed, 66 insertions(+), 7 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 11e3264..58fd50c 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -500,6 +500,8 @@ uint64_t it_acct_pcrel_invals;  /* invalidated CF_PCREL TBs (each emptied every
+  *   3  the budget had been cut short to end at a page boundary
+  */
+ uint64_t it_acct_tb_end[4];
++/* And, for the blocks the translator ended, what it ended them with (is_jmp). */
++uint64_t it_acct_isjmp[16];
+ /* The budget a block was given, and how many were given one, for its mean. */
+ uint64_t it_acct_budget_sum, it_acct_budget_n;
+ /* Which interrupt was delivered, by CPU_INTERRUPT_* bit. */
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index 5923083..795c958 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -122,6 +122,7 @@ extern uint64_t it_acct_pcrel_invals, it_acct_jc_flushes;
+ extern uint64_t it_acct_tb_end[4];
+ extern uint64_t it_acct_budget_sum, it_acct_budget_n;
+ extern uint64_t it_acct_irqbit[32];
++extern uint64_t it_acct_isjmp[16];
+ 
+ /* The CF_* bits by name, so a "same-pc miss" says what differed. */
+ static const char *acct_cflag_name(int bit)
+@@ -142,16 +143,47 @@ static const char *acct_cflag_name(int bit)
+     }
+ }
+ 
+-/* The CPU_INTERRUPT_* bits that every target shares. */
++/*
++ * The interrupt bits, by bit number rather than by value -- which is what the
++ * first version of this got wrong, so a log reading "RESET x42691" was really
++ * the arm FIQ line and "EXITTB x270030" was the ordinary IRQ.
++ */
+ static const char *acct_irq_name(int bit)
+ {
+     switch (bit) {
+-    case 0: return "HARD";
+-    case 1: return "EXITTB";
+-    case 2: return "HALT";
+-    case 3: return "DEBUG";
+-    case 4: return "RESET";
+-    default: return "target";
++    case 1: return "IRQ";          /* CPU_INTERRUPT_HARD   0x0002 */
++    case 2: return "EXITTB";       /* 0x0004 */
++    case 3: return "VINMI";        /* TGT_EXT_0 0x0008 */
++    case 4: return "FIQ";          /* TGT_EXT_1 0x0010, arm's fast interrupt */
++    case 5: return "HALT";         /* 0x0020 */
++    case 6: return "VIRQ";         /* TGT_EXT_2 0x0040 */
++    case 7: return "DEBUG";        /* 0x0080 */
++    case 9: return "VFIQ";         /* TGT_EXT_3 0x0200 */
++    case 10: return "RESET";       /* 0x0400 */
++    case 12: return "NMI";         /* TGT_EXT_4 0x1000 */
++    default: return "?";
++    }
++}
++
++/* What the arm translator ended a block with (target/arm/tcg/translate.h). */
++static const char *acct_isjmp_name(int v)
++{
++    switch (v) {
++    case 0: return "NEXT";
++    case 1: return "TOO_MANY";
++    case 2: return "NORETURN";
++    case 3: return "JUMP";            /* DISAS_TARGET_0: pc changed dynamically */
++    case 4: return "UPDATE_EXIT";
++    case 5: return "WFI";
++    case 6: return "SWI";
++    case 7: return "WFE";
++    case 8: return "HVC";
++    case 9: return "SMC";
++    case 10: return "YIELD";
++    case 11: return "BX_EXCRET";
++    case 12: return "EXIT";
++    case 13: return "UPDATE_NOCHAIN";
++    default: return "other";
+     }
+ }
+ 
+@@ -246,6 +278,23 @@ static void mttcg_acct_dump(int64_t now)
+                         ? (double)it_acct_budget_sum / it_acct_budget_n : 0.0);
+         }
+     }
++    {
++        uint64_t all = 0;
++
++        for (int v = 0; v < 16; v++) {
++            all += it_acct_isjmp[v];
++        }
++        if (all) {
++            fprintf(stderr, "[acct]   the translator ended them with:");
++            for (int v = 0; v < 16; v++) {
++                if (it_acct_isjmp[v] * 200 > all) {   /* anything over 0.5% */
++                    fprintf(stderr, " %s %.0f%%", acct_isjmp_name(v),
++                            100.0 * it_acct_isjmp[v] / all);
++                }
++            }
++            fprintf(stderr, "\n");
++        }
++    }
+     for (int b = 0; b < 32; b++) {
+         if (it_acct_irqbit[b]) {
+             fprintf(stderr, "[acct]   interrupt %s (bit %d) x%" PRIu64 "\n",
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index a0a7a37..9ed14d3 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -122,6 +122,7 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
+ /* The vCPU accounting (accel/tcg/cpu-exec.c): why a block stopped translating. */
+ extern bool it_acct_on;
+ extern uint64_t it_acct_tb_end[4];
++extern uint64_t it_acct_isjmp[16];
+ extern uint64_t it_acct_budget_sum, it_acct_budget_n;
+ 
+ 
+@@ -203,6 +204,13 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+         if (db->is_jmp != DISAS_NEXT) {
+             if (unlikely(it_acct_on)) {
+                 it_acct_tb_end[0]++;
++                /*
++                 * Which kind of ending. "The translator ended it" turned out
++                 * to be 99% of them at three instructions a block, so the one
++                 * bucket says nothing: this says whether that is branches,
++                 * system registers, exception returns or something else.
++                 */
++                it_acct_isjmp[db->is_jmp < 16 ? db->is_jmp : 15]++;
+             }
+             break;
+         }
+-- 
+2.43.0
+

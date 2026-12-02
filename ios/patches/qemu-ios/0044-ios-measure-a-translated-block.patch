@@ -1,0 +1,99 @@
+From c43fc217e07badb77935ecdaa8fc939a57cb390b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 09:22:34 -0700
+Subject: [PATCH] ios: measure how long a translated block actually is
+
+The accounting's "insn/blk" is instructions divided by blocks, both counted in
+cpu_exec_loop just before cpu_loop_exec_tb -- which means only the blocks the
+execution loop dispatches. A block reached by a chained goto_tb, or by a
+goto_ptr that hit in the jump cache, never passes that point and is never
+counted. So the figure is really "instructions executed per time execution
+fell out of the chain", and sixteen devices reading 2.0 to 3.1 says that
+happens every two or three instructions, not that blocks are three
+instructions long.
+
+Those are different findings with different fixes, and the line did not
+distinguish them. The translator now counts what it actually produced, and the
+dump says so in as many words.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ accel/tcg/cpu-exec.c            |  2 ++
+ accel/tcg/tcg-accel-ops-mttcg.c |  7 +++++++
+ accel/tcg/translator.c          | 14 ++++++++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 58fd50c..d73aa8b 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -502,6 +502,8 @@ uint64_t it_acct_pcrel_invals;  /* invalidated CF_PCREL TBs (each emptied every
+ uint64_t it_acct_tb_end[4];
+ /* And, for the blocks the translator ended, what it ended them with (is_jmp). */
+ uint64_t it_acct_isjmp[16];
++/* Instructions and blocks as *translated*, which is not what insn/blk counts. */
++uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
+ /* The budget a block was given, and how many were given one, for its mean. */
+ uint64_t it_acct_budget_sum, it_acct_budget_n;
+ /* Which interrupt was delivered, by CPU_INTERRUPT_* bit. */
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index 795c958..b14774a 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -123,6 +123,7 @@ extern uint64_t it_acct_tb_end[4];
+ extern uint64_t it_acct_budget_sum, it_acct_budget_n;
+ extern uint64_t it_acct_irqbit[32];
+ extern uint64_t it_acct_isjmp[16];
++extern uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
+ 
+ /* The CF_* bits by name, so a "same-pc miss" says what differed. */
+ static const char *acct_cflag_name(int bit)
+@@ -276,6 +277,12 @@ static void mttcg_acct_dump(int64_t now)
+                     100.0 * it_acct_tb_end[3] / ends,
+                     it_acct_budget_n
+                         ? (double)it_acct_budget_sum / it_acct_budget_n : 0.0);
++            fprintf(stderr, "[acct]   a translated block holds %.1f instructions "
++                    "(%" PRIu64 " blocks translated); the insn/blk above is instructions over blocks "
++                    "dispatched from the loop, which is a different thing\n",
++                    it_acct_xlat_blocks
++                        ? (double)it_acct_xlat_insns / it_acct_xlat_blocks : 0.0,
++                    it_acct_xlat_blocks);
+         }
+     }
+     {
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 9ed14d3..dfc9f82 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -124,6 +124,7 @@ extern bool it_acct_on;
+ extern uint64_t it_acct_tb_end[4];
+ extern uint64_t it_acct_isjmp[16];
+ extern uint64_t it_acct_budget_sum, it_acct_budget_n;
++extern uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
+ 
+ 
+ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+@@ -227,6 +228,19 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+         }
+     }
+ 
++    /*
++     * How long the block actually came out. The accounting's "insn/blk" is
++     * instructions over blocks *dispatched from the execution loop*, which is
++     * not the same thing at all: a block reached by a chain or a goto_ptr is
++     * never counted there, so that figure is really "instructions per time
++     * execution fell out of the chain" and says nothing about how much the
++     * translator managed to put in one block. This does.
++     */
++    if (unlikely(it_acct_on)) {
++        it_acct_xlat_insns += db->num_insns;
++        it_acct_xlat_blocks++;
++    }
++
+     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
+     ops->tb_stop(db, cpu);
+     gen_tb_end(tb, cflags, icount_start_insn, db->num_insns);
+-- 
+2.43.0
+

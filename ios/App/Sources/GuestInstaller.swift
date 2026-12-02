@@ -373,11 +373,16 @@ extension GuestAgent {
             }
             // Where the kernel's own console has got to, so only what this probe causes is read back afterwards.
             let mark = Self.serialLength()
-            let probe = await run([binary], timeout: 8)
+            // Twenty-five seconds, not eight. The refusal does arrive -- it was in the console all along -- but
+            // about twelve seconds after the spawn, because the kernel only checks the main binary's first page
+            // when dyld finally jumps to it, and dyld on a 0.2 Minsn/s device takes a while to get there. The
+            // eight-second probe gave up first and then read a console that had nothing in it yet, and reported
+            // that as "the kernel says nothing". It was the instrument, twice.
+            let probe = await run([binary], timeout: 25)
             // The console is a file the emulator writes as it goes; a line written at the instant of the kill can
             // still be in flight when the probe gives up. DP 9 read it immediately and saw nothing, while the
             // console did in the end carry exactly the refusal it was looking for.
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
             let refused = Self.serialSaid("INVALID PAGE", after: mark)
             if refused {
                 log("\(display)\u{2019}s binary was refused by the kernel: its console says CODESIGNING ... "
@@ -436,6 +441,40 @@ extension GuestAgent {
                 _ = await unlink(path: control)
             } else {
                 log("Control: couldn\u{2019}t place lt-mkdirs inside the app\u{2019}s folder to compare against.")
+            }
+
+            // A second control, and the one that matters now. lt-mkdirs runs there, so a signed program in an
+            // app's folder is fine -- but lt-mkdirs is static, entered straight from the kernel, and the app is
+            // dynamically linked and reached through dyld. That is the one difference left standing.
+            //
+            // lt-notify is this app's own dynamically linked helper, signed the same way, and on every iPhone OS
+            // 2 install it has answered with nothing at all -- which is what a program killed before its first
+            // instruction looks like. If it is refused here too, then this was never about apps: it is dyld and
+            // an ad-hoc signature, and the same thing has been quietly happening to our own helper all along.
+            if await ensureNotifier() {
+                let dyn = appPath + "/ltm-control-dyld"
+                if let helper = await getFile(GuestNotifyBinary.guestPath),
+                    await putData(helper, guestPath: dyn, mode: "0755") {
+                    let mark = Self.serialLength()
+                    let ran = await run([dyn, "com.apple.mobile.installation_cache_changed"], timeout: 25)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    let said = String(decoding: ran?.output ?? Data(), as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if Self.serialSaid("INVALID PAGE", after: mark) {
+                        log("Control 2: lt-notify, dynamically linked and signed the same way, is refused by the "
+                            + "kernel as well. So this is not about apps \u{2014} a signed program that goes "
+                            + "through dyld is refused and a static one is not.")
+                    } else if let ran, ran.status == 0, !said.isEmpty {
+                        log("Control 2: lt-notify runs (exit 0, said \u{201C}\(said)\u{201D}). A dynamically "
+                            + "linked signed program is fine too, so the app\u{2019}s own binary is the odd one.")
+                    } else {
+                        log("Control 2: lt-notify answered "
+                            + (ran.map { "exit \($0.status)" } ?? "nothing")
+                            + (said.isEmpty ? " and said nothing" : ", said \u{201C}\(said)\u{201D}")
+                            + ", and the console did not complain.")
+                    }
+                    _ = await unlink(path: dyn)
+                }
             }
         }
 

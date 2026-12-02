@@ -1,0 +1,103 @@
+From 654a1f572ea83e3b7a327de8d823ca4e6c253d36 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 11:15:02 -0700
+Subject: [PATCH] ios: say why the iPod touch 2G's audio decoder gave up
+
+AMC is the S5L8720's audio media codec, and the file's own header says it is
+on the path of every sound the system plays. A 2.2.1 iPod touch printed
+"AMC: DMA decode failed" 283 times in one sitting, with music silent and the
+lock sound -- which is raw PCM and never reaches this path -- working fine.
+
+The function has six ways to give up and printed one word for all of them: too
+many DMA links, a descriptor the engine cannot reach, a descriptor that would
+not read, a zero-length link, audio at an unreachable address, more than a
+megabyte at once, an empty chain, or no decoder for the format. Each now says
+which, once, and again only when the reason changes rather than on every
+failure.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ hw/arm/ipod_touch_amc.c | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/ipod_touch_amc.c b/hw/arm/ipod_touch_amc.c
+index 5c0046a..c6e3dbd 100644
+--- a/hw/arm/ipod_touch_amc.c
++++ b/hw/arm/ipod_touch_amc.c
+@@ -374,6 +374,13 @@ static void amc_decode_fail(IPodTouchAMCState *s)
+     if (!d->capacity) s->pending |= s->dma_done;
+ }
+ 
++/*
++ * Why the last amc_decode_dma gave up. It had six ways to fail and one word
++ * for all of them, and a 2.2.1 iPod touch took that path 283 times in one
++ * sitting with no music coming out -- every one of them silently identical.
++ */
++static const char *amc_dma_why = "";
++
+ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+ {
+     AMCDecoder *d = s->decoder;
+@@ -389,6 +396,9 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+         if (links == 64 || link == -1 ||
+             address_space_read(&address_space_memory, link,
+                 MEMTXATTRS_UNSPECIFIED, words, sizeof(words))) {
++            amc_dma_why = links == 64 ? "more than 64 DMA links"
++                        : link == -1 ? "the DMA descriptor is at an address this engine cannot reach"
++                        : "the DMA descriptor could not be read";
+             return false;
+         }
+         uint32_t next = le32_to_cpu(words[0]);
+@@ -399,17 +409,22 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+         /* The input itself: AMC 2.1 sources are engine-local, 2.0's DRAM. */
+         hwaddr from = amc_dma_addr(s, s->rev21, src, size);
+         if (!size || from == -1 || input->len + size > 1024 * 1024) {
++            amc_dma_why = !size ? "a DMA link carries no bytes"
++                        : from == -1 ? "the audio is at an address this engine cannot reach"
++                        : "more than a megabyte of input in one go";
+             return false;
+         }
+         unsigned offset = input->len;
+         g_byte_array_set_size(input, offset + size);
+         if (address_space_read(&address_space_memory, from,
+             MEMTXATTRS_UNSPECIFIED, input->data + offset, size)) {
++            amc_dma_why = "the audio itself could not be read out of memory";
+             return false;
+         }
+         head = next;
+     }
+     if (!input->len) {
++        amc_dma_why = "the DMA chain was empty";
+         return false;
+     }
+     if (!d) {
+@@ -423,6 +438,8 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+         d->codec = avcodec_alloc_context3(codec);
+         d->frame = av_frame_alloc();
+         if (!codec || !d->codec || !d->frame) {
++            amc_dma_why = !codec ? "this build of libavcodec has no decoder for that format"
++                                 : "the decoder could not be set up";
+             goto done;
+         }
+         uint8_t config[12];
+@@ -1331,7 +1348,15 @@ static void amc_decode_tick(void *opaque)
+             ((AMCDecoder *)s->decoder)->dma_pending = true;
+             amc_decode_drain(s);
+         } else {
+-            warn_report("AMC: DMA decode failed");
++            /* Said when the reason changes, not 283 times over. */
++            static const char *told;
++            const char *why = amc_dma_why[0] ? amc_dma_why : "no reason recorded";
++
++            if (told != why) {
++                told = why;
++                warn_report("AMC: DMA decode failed -- %s. Every sound the system plays goes "
++                            "through this, so music is silent while it does.", why);
++            }
+             amc_decode_fail(s);
+         }
+     }
+-- 
+2.43.0
+

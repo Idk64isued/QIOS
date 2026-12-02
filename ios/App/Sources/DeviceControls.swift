@@ -171,6 +171,7 @@ final class DeviceControls: ObservableObject {
         // for the life of the app, so a device without a charger line (or one asked before it had one) left the
         // charger and the battery switched off for every device opened afterwards.
         unsupported.removeAll()
+        powerSaid = nil
         UIDevice.current.isBatteryMonitoringEnabled = true
         applyPowerState()
         if passMotion { startMotion() }
@@ -276,6 +277,9 @@ final class DeviceControls: ObservableObject {
 
     /// A cable and a high-power port. iOS reports "external power" and stops idle-sleeping when it sees one, which
     /// is also what keeps a device awake while you are looking at it.
+    /// What was last said to the machine, so a change is reported once rather than twice a second.
+    private var powerSaid: Bool?
+
     func applyPowerState() {
         // A no from a machine that has not booted yet means "not yet", not "never": the device models these calls
         // reach are built as the guest comes up. Writing that down as unsupported is how a device could end up
@@ -286,6 +290,15 @@ final class DeviceControls: ObservableObject {
         }
         if !unsupported.contains("charger"), let charger = qemu?.usbCharger, !charger(reportCharger), believable {
             unsupported.insert("charger")
+        }
+        // Said out loud, because until now nothing anywhere recorded whether this worked. "The charger never
+        // shows up" and "the charger was never asked for" read identically in every log so far.
+        if believable, powerSaid != reportCharger {
+            powerSaid = reportCharger
+            let missing = ["usb", "charger"].filter { unsupported.contains($0) }
+            LTMLog.note("Charger: told the device a charger is \(reportCharger ? "plugged in" : "unplugged")"
+                + (missing.isEmpty ? " and it took it."
+                   : ", and it refused: \(missing.joined(separator: ", ")). This device cannot report one."))
         }
     }
 
