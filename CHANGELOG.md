@@ -3,6 +3,31 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.4.4
+
+One change, and it is the other half of 10.4.2's iPhone OS 2 work. 10.4.2 made the install helpers loadable on 2.x
+and then never used them there.
+
+**The device's own installer now runs on iPhone OS 2**
+- The gate read `major == 3 && minor >= 1`. The reason it stopped at 3.1 is written in the comment above it:
+  lt-install carried `LC_DYLD_INFO_ONLY`, which arrived with iPhone OS 3.1, so "below 3.1 lt-install cannot load" --
+  which is exactly what Control 2 said on 2.2.1 in its own words, `dyld: unknown required load command 0x80000022`.
+- 10.4.2 made the helpers **classic-linked**, which every dyld from 1.x reads. That removed the floor and left the
+  gate standing on a premise that no longer existed.
+- The other half was already in place: the Mac app's catalog bakes AppSync into the iPod touch 2G **from 2.1.1**,
+  which is that device's first release. So installd on a prepared iPod touch 2G can accept an app that is not App
+  Store-signed, the same as on 3.1, 3.2, 4 and 5 where this route is confirmed working.
+- **Why this is the likely answer to apps that install and then will not open.** On iPhone OS 2 the hand-written
+  path is all there has ever been, and the one thing it cannot do is register an app with the part of the system
+  that owns the list of apps. That is the same gap that left iOS 4 and 5 showing blank icons for apps written in by
+  hand, and installd is what closed it there.
+- Behind the same setting, now **Settings ▸ Advanced ▸ Device installer on older systems** (was "on iOS 3"); the
+  stored preference is unchanged, so anyone who had it on still has it on. A device prepared without AppSync -- the
+  original iPhone, the first iPod touch -- has installd refuse, and the hand-written path runs exactly as before, so
+  the worst case is a slower install. Unconfirmed on device: it needs one run on 2.2.1.
+
+Nothing else changed. No new emulator patches.
+
 ## Halcyon 10.4.3
 
 One report with graphics capture on, four games in it, and it answered more than it was sent to answer. **Minecraft PE

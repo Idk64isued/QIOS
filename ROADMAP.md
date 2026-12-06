@@ -72,6 +72,13 @@ intervals of "NO DRAWS" and a black drawable. Too short to conclude anything.
 Minecraft hit 44 fps in the same session at the same thermal state. So this is not heat and not a leak. Whatever makes
 Wipeout 1 feel worse the longer it runs is a separate question and has not been measured.
 
+**Apps on iPhone OS 2 install but do not open.** 10.4.4 sends them through the device's own installer instead of
+the hand-written path, which is what closed the same gap on iOS 4 and 5. Needs one run on 2.2.1 with Settings ▸
+Advanced ▸ Device installer on older systems on. `installd installed <app> ... in N s` means the route worked;
+`installd: the install helpers didn't go in` means lt-install still is not loading and the classic-binding work is
+not finished; `installd: <app> not installed, code N` means it loaded and installd refused, which is a different
+and more interesting problem.
+
 **Games that used to work and reportedly stopped.** Patch 0052 is one candidate answer: the framebuffer claim it
 fixes depends on an app's call order, so it hits some games and not others. Still worth a log to see whether the
 games in question are the ones that attach before sizing.

@@ -136,9 +136,17 @@ extension GuestAgent {
         var raised = false
         // Settled here because it decides whether raising one is safe: see below.
         let minorVersion = Int((guestVersion ?? "0.0").split(separator: ".").dropFirst().first ?? "0") ?? 0
-        let threeOne = major == 3 && minorVersion >= 1
+        // iPhone OS 2.1 and later, and iOS 3.1 and later, behind the one setting. The gate used to stop at 3.1 for
+        // a reason that no longer holds: lt-install was linked with LC_DYLD_INFO_ONLY, which arrived with iPhone OS
+        // 3.1, so below that dyld refused to load it at all ("dyld: unknown required load command 0x80000022", 2.2.1,
+        // 10.4.2's Control 2). It is classic-linked now and every dyld these devices ship reads it, so the helper
+        // loads on 2.x and the route it opens is available there too. AppSync is the other half and it is already
+        // present: the Mac app's catalog bakes it into the iPod touch 2G from 2.1.1, which is that device's first
+        // release. A device prepared without it -- the original iPhone, the first iPod touch -- has installd refuse,
+        // and the hand-written path below runs exactly as it always has.
+        let olderSystem = ((major == 2 && minorVersion >= 1) || (major == 3 && minorVersion >= 1))
             && UserDefaults.standard.bool(forKey: "installdOnThree")
-        let tryingInstalld = (threeOne || major >= 4) && major < 6 && ops.contains("spawn") && !installdRefuses
+        let tryingInstalld = (olderSystem || major >= 4) && major < 6 && ops.contains("spawn") && !installdRefuses
 
         /// Puts the icon up, and is awaited rather than fired off: the add and the cancel are two independent agent
         /// requests, and a fast failure below could otherwise run the cancel before the add had landed, leaving an
@@ -184,9 +192,14 @@ extension GuestAgent {
         // Not on iOS 6. There installd has refused every app this way (-1, whatever it was given), and Update 55 —
         // which never asked it — installed eBay on that same device on 22 Nov 2026 with the sequence in step 6 below:
         // "iOS rebuilt its app list with eBay in it", and every earlier app came back with it. That is the route.
-        // And, behind a setting, iOS 3.1 and later: the Mac app's catalog bakes AppSync into the iPod touch 2G from
-        // 2.1.1 and into the iPhone 3G, 3GS and iPad from 3.x -- not only "iOS 4-capable recipes", as this used to
-        // say -- and lt-install's binding format is the one dyld reads from 3.1. Below 3.1 lt-install cannot load.
+        // And, behind a setting, iPhone OS 2.1 and later: the Mac app's catalog bakes AppSync into the iPod touch 2G
+        // from 2.1.1 and into the iPhone 3G, 3GS and iPad from 3.x -- not only "iOS 4-capable recipes", as this used
+        // to say. This said "from 3.1" because lt-install carried LC_DYLD_INFO_ONLY and no dyld before 3.1 would load
+        // it; 10.4.2 made the helpers classic-linked, which every dyld from 1.x reads, so that floor is gone.
+        //
+        // Which matters most on iPhone OS 2, because there the hand-written path is all there has ever been, and what
+        // it cannot do is register an app with the system that owns the registry. That is the same gap that left iOS
+        // 4 and 5 with blank icons for apps written in by hand, and installd is what closed it there.
         if tryingInstalld {
             if let installed = try await installThroughInstalld(
                 ipa: ipa, bundleID: bundleID, display: display, progress: progress)
