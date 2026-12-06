@@ -3,6 +3,43 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.4
+
+A graphics audit against upstream. The headline it produced was wrong and the check that disproved it is the useful
+part, so both are written down.
+
+**PVRTC on ANGLE: three explanations ruled out in ANGLE's own source**
+- Upstream never hands PVRTC to the GPU at all. It bundles Imagination's decoder (`hw/arm/powervr/`) and uploads
+  RGBA8888 on every host, because "desktop CGL has no PVRTC at all, nor does any GL this ever runs on outside iOS".
+  Patches 0035-0037 invented the pass-through, so there is no upstream code to copy for it -- but there is also no
+  upstream bug here. Ours is the extension.
+- The likely mechanism -- Metal's rule that PVRTC uploads must pass `bytesPerRow == 0`, which a release build can
+  swallow silently -- **is not it.** ANGLE already does exactly that, with the rule quoted in a comment. Two more
+  candidates died the same way: the staging-buffer path that would corrupt a compressed upload cannot be reached on
+  iOS, and ANGLE's real restriction (PVRTC must be square and power-of-two on Apple silicon) raises a proper
+  `GL_INVALID_OPERATION` and was already satisfied by all 145 of the black uploads.
+- What is left, and the measurement that would settle it, is in `ios/notes/angle-pvrtc.md`. The short version: the
+  only honest detector is a readback -- upload one known block, draw it, read one pixel, compare against our own
+  decoder. Upstream has both halves of that test already. That also replaces 0036's hard-coded renderer name, and
+  the same unchecked risk on the iPhone's own GL.
+
+**Fixed**
+- **16-bit textures are quantised to the nearest colour, not the truncated one** (patch 0048). The audit called the
+  truncation a hue-shift bug with a four-line fix; mirroring the arithmetic over all 256 input values showed its
+  proposed fix would have nearly doubled the error and brightened everything, because the GPU expands a 5-bit field
+  by replicating its bits. Truncation was unbiased, just wrong slightly too often. The nearest value takes the
+  4-bit fields from a mean error of 5.31 to 4.22 and a worst case of 15 to 8; 5-bit 2.62 to 2.05, 6-bit 1.25 to
+  1.01. The hue shift itself is RGB565 -- six bits of green against five of red and blue -- and no arithmetic
+  removes it.
+
+**Added**
+- **Graphics memory is adjustable** (Settings, 256-768 MB, default unchanged at 320). Upstream allows 512, "the
+  largest RAM rather than a device's texture budget", because a decoded PVRTC texture is eight times its size on the
+  device; patch 0034 lowered ours to 320 to leave the process room. Past the cap a game is told it has run out, as
+  these devices' own drivers did, so the cap is a correctness limit for the guest and not only a budget -- and the
+  Minecraft PE launch crash happened with graphics memory already full. `IT_GLES_MAX_MB` existed but nothing could
+  set it, so this was untestable without a CI build. Now it is one tap.
+
 ## Halcyon 10.3
 
 We read the source we are porting -- all of it, area by area, against our own -- and it overturned more than it

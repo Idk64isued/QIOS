@@ -168,6 +168,13 @@ final class Emulator: ObservableObject {
             // saving but needs a driver that truly supports it (the default renderer claims to and draws black,
             // so the emulator refuses it there). Keeping the decoded result at 16 bits a pixel is only 2x but
             // asks nothing of the driver and works everywhere, so it carries the renderers the first cannot.
+            // How much the host GL may hold. Upstream's figure is 512 MiB, chosen as "the largest RAM rather than a
+            // device's texture budget" because a decoded PVRTC texture is 8-16x its size on the device; patch 0034
+            // lowered the default to 320 to leave the process room. Past the cap the guest gets GL_OUT_OF_MEMORY,
+            // which is a correctness limit for it, so it is adjustable here: the Minecraft PE launch crash happened
+            // with GL memory already full and this is the knob that tests whether the cap is the cause.
+            let capMB = UserDefaults.standard.integer(forKey: "glMemoryMB")
+            if capMB >= 64, capMB <= 4096 { setenv("IT_GLES_MAX_MB", String(capMB), 1) } else { unsetenv("IT_GLES_MAX_MB") }
             let smaller = UserDefaults.standard.bool(forKey: "pvrtcNative")
             setenv("IT_GLES_PVRTC_NATIVE", smaller ? "1" : "0", 1)
             setenv("IT_GLES_PVRTC_16BIT", smaller ? "1" : "0", 1)

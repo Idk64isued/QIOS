@@ -1,0 +1,58 @@
+From da97772c0ce2197f722b784cebae09ddf334506b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 01:14:44 -0700
+Subject: [PATCH] ios: the nearest 16-bit colour, not the truncated one
+
+gles_pack16 dropped the low bits. The GPU reads a 5-bit field back by
+replicating its bits, so the value to store is the one whose expansion
+is nearest -- round(v * max / 255). Truncation is unbiased but wrong a
+little more often: across all 256 inputs the 4-bit fields go from a
+mean error of 5.31 to 4.22 and a worst case of 15 to 8, 5-bit from 2.62
+to 2.05 (worst 7 to 4), 6-bit from 1.25 to 1.01 (worst 3 to 2).
+
+This does not fix the hue shift "Smaller textures" shows on ANGLE.
+RGB565 keeps six bits of green against five of red and blue, so a
+gradient leans green whatever the arithmetic; that is the format. Only
+full depth -- native PVRTC, once ANGLE can be made to take it -- or
+dithering removes it.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ hw/arm/gles-host.c | 22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 374ea34..4611f5d 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -3179,10 +3179,26 @@ static void gles_pack16(uint8_t *buf, size_t pixels, bool alpha)
+ 
+     for (size_t i = 0; i < pixels; i++) {
+         const uint8_t *p = buf + i * 4;
+-        uint16_t r = p[0], g = p[1], b = p[2], a = p[3];
++        unsigned r = p[0], g = p[1], b = p[2], a = p[3];
+ 
+-        out[i] = alpha ? (uint16_t)(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4))
+-                       : (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
++        /*
++         * The nearest representable value, not the truncated one. The GPU reads a 5-bit field back by replicating
++         * its bits -- 31 becomes 255, 1 becomes 8 -- so the value to store is the one whose expansion is closest,
++         * round(v * max / 255), which in integers is (v * max + 127) / 255.
++         *
++         * Dropping the low bits instead (v >> 3) is not biased, but it is the wrong value a little more often: over
++         * all 256 inputs it costs a mean error of 5.31 against 4.22 for the 4-bit fields and doubles the worst case,
++         * 15 against 8. 5-bit goes 2.62 -> 2.05 (worst 7 -> 4), 6-bit 1.25 -> 1.01 (worst 3 -> 2).
++         *
++         * Note what this does not fix. Half the banding is the depth itself, and RGB565's green keeps six bits where
++         * red and blue keep five, so a smooth gradient still shifts hue slightly towards green however it is
++         * quantised. That is the format, not the arithmetic; only not packing at all, or dithering, removes it.
++         */
++        out[i] = alpha
++            ? (uint16_t)((((r * 15 + 127) / 255) << 12) | (((g * 15 + 127) / 255) << 8)
++                         | (((b * 15 + 127) / 255) << 4) | ((a * 15 + 127) / 255))
++            : (uint16_t)((((r * 31 + 127) / 255) << 11) | (((g * 63 + 127) / 255) << 5)
++                         | ((b * 31 + 127) / 255));
+     }
+ }
+ 

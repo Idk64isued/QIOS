@@ -54,6 +54,7 @@ struct DeviceSettingsView: View {
     @AppStorage("microphone") private var microphone = true
     @AppStorage("glRenderer") private var glRenderer = "angle"
     @AppStorage("codeCacheMB") private var codeCacheMB = 512
+    @AppStorage("glMemoryMB") private var glMemoryMB = 320
     @AppStorage("glCapture") private var glCapture = false
     @AppStorage("pvrtcNative") private var pvrtcNative = false
     @AppStorage("matrixPalette") private var matrixPalette = false
@@ -282,6 +283,19 @@ struct DeviceSettingsView: View {
                             Text("256").tag(256)
                             Text("512").tag(512)
                             Text("1024").tag(1024)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Graphics memory: \(glMemoryMB) MB")
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                            .foregroundStyle(Theme.primaryText)
+                        note("How much the graphics system may hold for a game\u{2019}s textures. Past it a game is told it has run out, the way these devices\u{2019} own drivers did \u{2014} so a game that wants more than this can fail to start. The Mac app allows 512. Compressed artwork takes eight times the room here as it did on the device, which is why this is lower. Takes effect on the next boot.")
+                        Picker("", selection: $glMemoryMB) {
+                            Text("256").tag(256)
+                            Text("320").tag(320)
+                            Text("512").tag(512)
+                            Text("768").tag(768)
                         }
                         .pickerStyle(.segmented)
                     }
