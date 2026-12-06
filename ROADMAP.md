@@ -61,9 +61,15 @@ Settings ▸ Graphics ▸ Finish hidden passes to test exactly that without the 
 run, the fix is a flush when a shared object changes hands, not on every unbind.** If it does not, the theory is
 wrong and the readback is doing something else. GL memory was already ruled out at 65 MiB of a 512 MB cap.
 
-**NFL Pro 2013 — drew nothing; fixed, unconfirmed.** All three of its framebuffers were claimed as "the screen"
-because it attaches a colour renderbuffer before sizing it, and nothing could withdraw the claim. Patch 0052
-withdraws it when the renderbuffer gets storage. Needs a run to confirm.
+**NFL Pro 2013 — draws now, with a white box where its offscreen passes should be.** All three of its framebuffers
+are still claimed as "the screen". Patch 0052 does not fire for it: that fix assumed the app sizes its colour
+renderbuffer after attaching it, and this one never sizes it at all. Patch 0055 adds the one fact that decides
+between the two possible fixes -- whether the three claims name one renderbuffer or three. One run with it answers
+the question; until then do not write a third guess.
+
+**SimCity Deluxe — black squares over the menu.** No GL errors anywhere in its section. A paletted ES 1.1 texture
+(`GL_PALETTE8_RGBA8_OES`, 16x16) decodes to flat white, which is either a failed palette read or a perfectly normal
+white-dot texture; patch 0055's palette line separates them.
 
 **Kitten Cat Simulator — needs a longer look.** Ten seconds in the 10.4.3 run, no framebuffer wrongly claimed, two
 intervals of "NO DRAWS" and a black drawable. Too short to conclude anything.
@@ -72,16 +78,26 @@ intervals of "NO DRAWS" and a black drawable. Too short to conclude anything.
 Minecraft hit 44 fps in the same session at the same thermal state. So this is not heat and not a leak. Whatever makes
 Wipeout 1 feel worse the longer it runs is a separate question and has not been measured.
 
-**Apps on iPhone OS 2 install but do not open.** 10.4.4 sends them through the device's own installer instead of
-the hand-written path, which is what closed the same gap on iOS 4 and 5. Needs one run on 2.2.1 with Settings ▸
-Advanced ▸ Device installer on older systems on. `installd installed <app> ... in N s` means the route worked;
-`installd: the install helpers didn't go in` means lt-install still is not loading and the classic-binding work is
-not finished; `installd: <app> not installed, code N` means it loaded and installd refused, which is a different
-and more interesting problem.
+**Apps on iPhone OS 2 install but do not open — now one step from the answer.** The 2.2.1 run went through the
+device's own installer for the first time: six staging stages and then `Error = ApplicationVerificationFailed`. So
+lt-install loads (10.4.2's classic binding, confirmed on device), installd runs, and only AppSync is missing from
+it. The app itself is ruled out: armv6, needs iOS 2.0, re-signed with SHA-1, byte-for-byte on the device.
 
-**Games that used to work and reportedly stopped.** Patch 0052 is one candidate answer: the framebuffer claim it
-fixes depends on an app's call order, so it hits some games and not others. Still worth a log to see whether the
-games in question are the ones that attach before sizing.
+What is left is why AppSync is not in installd. `libappsync.dylib` is present (134624 bytes); installd's launchd job
+could not be read. 10.4.7 looks for the dyld restriction marker on iPhone OS 2 (the gate was `major >= 4`), re-signs
+the edited installd for that kernel, and reports why the job could not be read and what else is in LaunchDaemons.
+Three outcomes to look for next run: the marker is there and gets renamed; it is not there and the insertion is
+being lost some other way; or there is no job at all on that version, which would mean installd is started another
+way and needs a different route entirely.
+
+**Games that used to work and reportedly stopped — one named cause, fixed, unconfirmed.** Office Jerk is 320x480 on
+a 640x960 phone and makes two GL contexts; the second put the shared frame buffer surface back to the panel's size
+and every present after it went to the empty part. Patch 0056. Any app smaller than the panel that makes a second
+context had the same bug, so some of the others should come back with it. Worth re-testing the whole list.
+
+**Flick Kick Field Goal (sif.KIKFG2011) — draws, with a white box over the lower half.** Its whole log section is
+clean: no refusals, no incomplete framebuffers, 63 textures, nothing flagged, 640x960 throughout so patch 0056 does
+not touch it. A silent failure and the next thing to look at once NFL and SimCity have answers.
 
 **FIFA 14 — crashes before it creates a GL context.** Not a graphics bug. Update 80 added install-time diagnostics
 (binary slices, MinimumOSVersion, UIRequiredDeviceCapabilities) that have not been read yet. Deferred: likely a

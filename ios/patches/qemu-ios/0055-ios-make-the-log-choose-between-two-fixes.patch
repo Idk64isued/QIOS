@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 14:05:00 -0700
+Subject: [PATCH] ios: make the log choose between two fixes instead of me
+ guessing again
+
+Two diagnostics, both for questions a report raised and could not answer.
+
+1. Which renderbuffer made a framebuffer "the drawable".
+
+The design note on fbo_drawable says two things: "Exactly one of the
+guest's framebuffers is the drawable", and "telling them apart needs
+no guesswork", the evidence being that only the CA drawable's
+renderbuffer never passes through glRenderbufferStorage.
+
+NFL Pro 2013 has three claimed at once:
+
+  DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741824, status 0x8cd6)
+    then: glBindFramebuffer(0) with fb 1 bound  [the drawable]
+    then: glBindFramebuffer(0) with fb 2 bound  [the drawable]
+    then: glBindFramebuffer(0) with fb 3 bound  [the drawable]
+
+so one of those two sentences is wrong, and which one decides the fix.
+Patch 0052 guessed: it assumed the app attaches a colour renderbuffer
+and sizes it afterwards, so storage arriving would disprove the claim.
+It never fired once across three reports, because this app never gives
+that renderbuffer storage at all.
+
+The line now names the renderbuffer behind each claim and counts the
+claims standing. Three claims on one renderbuffer means the app really
+is pointing three framebuffers at the drawable and only the newest
+should stand. Three claims on three renderbuffers means "a colour
+renderbuffer with no GL storage" does not identify the drawable, and
+the answer has to come from CoreAnimation, which is the side that
+gives the real one its storage. One line per change, so an app that
+re-attaches every frame costs one.
+
+2. Whether a flat white decode read its palette.
+
+  decoded 0x8b96 16x16 -> mean rgba 255,255,255,255  (FLAT WHITE -- decode produced nothing)
+
+GL_PALETTE8_RGBA8_OES, during SimCity Deluxe, which draws black squares
+over its menu. But an engine keeping a small white texture to push
+solid-colour quads through one shader decodes to exactly this line with
+nothing wrong at all, and the report cannot tell the two apart -- it
+says so itself.
+
+The palette can. A real one has entries that differ; a palette this
+layer failed to read is the same four bytes all the way down. So when
+a decode comes out flat, the line now says which, with the first two
+entries. Still one line per format and size.
+
+Neither of these fixes anything. They stop the next fix being a guess.
+
+---
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 6a3c0c0..49463c7 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -3422,7 +3422,7 @@ static size_t gles_palette_level(const uint8_t *pal, uint32_t type,
+  * size, so a mip chain costs a handful of lines at load time and nothing after.
+  */
+ static void gles_report_decode(uint32_t fmt, uint32_t w, uint32_t h,
+-                               const uint8_t *rgba)
++                               const uint8_t *rgba, const uint8_t *pal, size_t pal_bytes)
+ {
+     static struct { uint32_t fmt, w, h; } seen[32];
+     static unsigned n_seen;
+@@ -3451,6 +3451,28 @@ static void gles_report_decode(uint32_t fmt, uint32_t w, uint32_t h,
+             (unsigned long long)(sum[2] / n), (unsigned long long)(sum[3] / n),
+             (sum[0] / n == 255 && sum[1] / n == 255 && sum[2] / n == 255)
+                 ? "  (FLAT WHITE -- decode produced nothing)" : "");
++    /*
++     * A flat white decode has two causes that look identical from here, and only the palette separates them.
++     * Engines keep a small white texture to draw solid-colour quads through the same shader, and decoding one
++     * correctly gives exactly this line with nothing wrong. A palette this layer failed to read gives it too. So
++     * when the result is flat, say what the palette held: a real one has entries that differ, a failed read is the
++     * same four bytes all the way down.
++     */
++    if (pal && pal_bytes >= 8 && sum[0] / n == 255 && sum[1] / n == 255 && sum[2] / n == 255) {
++        size_t j;
++        bool uniform = true;
++
++        for (j = 4; j < pal_bytes; j++) {
++            if (pal[j] != pal[j % 4]) {
++                uniform = false;
++                break;
++            }
++        }
++        fprintf(stderr, "[gles]   its palette: %zu bytes, first two entries %02x%02x%02x%02x %02x%02x%02x%02x, "
++                "%s\n", pal_bytes, pal[0], pal[1], pal[2], pal[3], pal[4], pal[5], pal[6], pal[7],
++                uniform ? "every byte after the first entry repeating it -- this layer did not read it"
++                        : "entries that differ, so the palette arrived and the texture really is white");
++    }
+ }
+ 
+ /*
+@@ -5912,7 +5934,7 @@ static int64_t gles_pvrtc_upload(CPUState *cpu, uint32_t target, uint32_t level,
+     } else {
+         memset(dst, 0, (size_t)w * h * 4);
+     }
+-    gles_report_decode(format, w, h, dst);
++    gles_report_decode(format, w, h, dst, NULL, 0);   /* not paletted: nothing to show */
+     /* Half the bytes, same picture to within a little banding. Done after the report so what it measures is the
+      * decode itself, not the packing. */
+     bool alpha = format == PVRTC_RGBA_2BPP || format == PVRTC_RGBA_4BPP;
+@@ -8708,7 +8730,8 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+                 }
+                 gles_palette_level(src, ptype, src + consumed, idx_bits,
+                                    entry_bytes, lw, lh, dst);
+-                gles_report_decode(ifmt, lw, lh, dst);
++                gles_report_decode(ifmt, lw, lh, dst, src,
++                                   (size_t)((idx_bits == 8) ? 256 : 16) * entry_bytes);
+                 if (!gles_charge_texture(target, lv, (uint64_t)lw * lh * 4)) {
+                     if (!lv) gles_debug_texture(target);
+                     return gles_reject(GL_OUT_OF_MEMORY);
+@@ -10075,9 +10098,33 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+             /* A color renderbuffer that never got GL storage is the CA
+              * drawable, so from now on this framebuffer MEANS gh.fbo. Any
+              * other color attachment takes that meaning away again. */
+-            gles_set_drawable(gh.bound_framebuffer,
+-                              rb && !g_hash_table_contains(
+-                                  gh.rb_sized, GUINT_TO_POINTER(rb)));
++            {
++            /*
++             * The claim, and the evidence for it, said out loud when it changes.
++             *
++             * The design note on fbo_drawable reads "Exactly one of the guest's framebuffers is the drawable" and
++             * "telling them apart needs no guesswork". NFL Pro 2013 has three claimed at once and draws into the
++             * screen's framebuffer from all three, so one of those two sentences is wrong -- and which one decides
++             * the fix. If the three claims name the SAME renderbuffer, the app really is pointing three
++             * framebuffers at the drawable and only the newest claim should stand. If they name THREE different
++             * renderbuffers, then "a colour renderbuffer with no GL storage" does not identify the drawable at
++             * all, and the answer has to come from the side that knows: CoreAnimation, which gives its
++             * renderbuffer storage outside GL.
++             *
++             * One line per change of claim, so an app that re-attaches every frame costs nothing after the first.
++             */
++            bool claim = rb && !g_hash_table_contains(gh.rb_sized, GUINT_TO_POINTER(rb));
++            bool was = gh.bound_framebuffer && gles_is_drawable(gh.bound_framebuffer);
++
++            gles_set_drawable(gh.bound_framebuffer, claim);
++            if (gh.bound_framebuffer && claim != was) {
++                fprintf(stderr, "[gles] framebuffer %u %s the drawable: colour renderbuffer %u, %s. %u "
++                        "framebuffer(s) claimed now\n", gh.bound_framebuffer,
++                        claim ? "now means" : "no longer means", rb,
++                        claim ? "never given GL storage" : "has GL storage of its own",
++                        gh.fbo_drawable ? g_hash_table_size(gh.fbo_drawable) : 0);
++            }
++            }
+         }
+         gles_trace_attach("glFramebufferRenderbuffer", attach, rb);
+         gles_attach_note("glFramebufferRenderbuffer", attach, rb, 0,
+-- 
+2.43.0

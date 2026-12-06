@@ -139,7 +139,28 @@ extension GuestAgent {
                     return false
                 }
             }
-            let patched = InstallDRestriction.renamed(image, at: section)
+            var patched = InstallDRestriction.renamed(image, at: section)
+            // On iPhone OS 2 an edited binary has to carry a signature over the bytes as they now are. That kernel
+            // is older than cs_enforcement_disable and hashes every page against the CodeDirectory as it is touched
+            // (GuestCodeSignature.swift), so sixteen renamed bytes are enough to have installd killed at its first
+            // page -- and a dead installd is worse than one that refuses. Done BEFORE anything is written, so a
+            // signature that cannot be made leaves installd exactly as it was.
+            let major = Int((guestVersion ?? "3").prefix { $0 != "." }) ?? 3
+            if major <= 2 {
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("installd-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: tmp) }
+                guard (try? patched.write(to: tmp)) != nil,
+                    ((try? MachOSignature.resign(tmp, force: true)) ?? 0) > 0,
+                    let signed = try? Data(contentsOf: tmp), !signed.isEmpty
+                else {
+                    log("installd: it carries the marker, but a signature for the edited copy could not be made, "
+                        + "and on this version an unsigned installd would not start at all. Left exactly as it was.")
+                    return false
+                }
+                patched = signed
+                log("installd: the edited copy is signed again with SHA-1, which is what this kernel checks")
+            }
             // Unlink first: installd is running and has its own text mapped. A fresh file leaves that copy alone
             // until launchd starts it again.
             guard await unlink(path: InstallDRestriction.path) else {
@@ -156,9 +177,18 @@ extension GuestAgent {
                 return false
             }
             await sync()
-            // It has to start again to be re-inserted: the running one is the unpatched text.
-            _ = await run(["/bin/launchctl", "stop", "com.apple.mobile.installd"], timeout: 20)
-            log("installd: marker renamed and installd restarted; AppSync should load into it now")
+            // It has to start again to be re-inserted: the running one is the unpatched text. Whether that
+            // worked is worth saying rather than assuming -- on iPhone OS 2 the AppSync probe suggests there may
+            // be no launchd job for installd at all, and if there is no launchctl either then the edit is on disk
+            // and the running copy is still the old one, which looks exactly like the edit not working.
+            let restarted = await run(["/bin/launchctl", "stop", "com.apple.mobile.installd"], timeout: 20)
+            if restarted?.status == 0 {
+                log("installd: marker renamed and installd restarted; AppSync should load into it now")
+            } else {
+                log("installd: marker renamed, but launchctl would not stop it ("
+                    + (restarted.map { "exit \($0.status)" } ?? "no answer")
+                    + "), so the copy still running is the old one. The next boot picks up the edited one.")
+            }
             return true
         }
     }

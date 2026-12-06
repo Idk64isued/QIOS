@@ -210,8 +210,14 @@ extension GuestAgent {
             // installd's job, which rules out the explanation this code carried for four updates and points at
             // dyld dropping the insertion instead. If that is what happened, it is fixable here and now, so the
             // marker is renamed and installd gets one more chance before the app is copied in by hand.
-            // Not on iOS 3: that fix renames a marker inside installd, which upstream only ever does from iOS 8.
-            if major >= 4, installdRefuses, !installdRestrictionTried, !installdNeverReached {
+            // This used to stop at iOS 4, on the reasoning that upstream only renames the marker from iOS 8 and
+            // older installds would not carry it. That reasoning already failed once -- the marker was there on an
+            // iOS 6 device -- and on iPhone OS 2 it had never been tested at all, because nothing could reach
+            // installd there until 10.4.4. It can now: 2.2.1 answered with the whole staging sequence and then
+            // `Error = ApplicationVerificationFailed`, which is installd refusing a signature it has no AppSync to
+            // accept. Whether dyld dropped that insertion is exactly what this looks at, and looking costs nothing:
+            // a device without the marker is reported and left alone.
+            if major >= 2, installdRefuses, !installdRestrictionTried, !installdNeverReached {
                 installdRestrictionTried = true
                 if await fixInstalldRestriction() {
                     installdRefuses = false
@@ -1398,14 +1404,37 @@ extension GuestAgent {
                 let dylib = await getFile("/usr/lib/libappsync.dylib")
                 var named = false
                 var jobFound = false
+                // Why it could not be read, not just that it could not. "installd's job could not be read" on
+                // 2.2.1 left two possibilities standing -- the job is somewhere else on that version, or it is
+                // there and will not parse -- and they want different answers. So: which paths were tried, what
+                // each one did, and if none of them worked, what IS in LaunchDaemons with "install" in its name.
+                var tried: [String] = []
                 for job in ["com.apple.mobile.installd", "com.apple.installd"] {
-                    guard let data = await getFile("/System/Library/LaunchDaemons/\(job).plist"),
-                        let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-                    else { continue }
+                    let path = "/System/Library/LaunchDaemons/\(job).plist"
+                    guard let data = await getFile(path) else {
+                        tried.append("\(job): no such file")
+                        continue
+                    }
+                    guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil)
+                        as? [String: Any]
+                    else {
+                        tried.append("\(job): \(data.count) bytes that would not parse as a plist")
+                        continue
+                    }
                     jobFound = true
                     let env = plist["EnvironmentVariables"] as? [String: String] ?? [:]
                     if (env["DYLD_INSERT_LIBRARIES"] ?? "").contains("libappsync") { named = true }
                     break
+                }
+                if !jobFound {
+                    var detail = tried.joined(separator: "; ")
+                    let daemons = await listDirectory("/System/Library/LaunchDaemons")
+                        .map(\.name).filter { $0.localizedCaseInsensitiveContains("install") }
+                    detail += daemons.isEmpty
+                        ? ". Nothing in LaunchDaemons has \u{201C}install\u{201D} in its name, so on this version "
+                            + "installd is started some other way and there is no job to carry the insertion"
+                        : ". LaunchDaemons does hold: " + daemons.sorted().joined(separator: ", ")
+                    log("installd\u{2019}s job: \(detail)")
                 }
                 log("AppSync on this device: libappsync.dylib \(dylib == nil ? "MISSING" : "present (\(dylib!.count) bytes)"), "
                     + "installd's job \(jobFound ? (named ? "names it" : "does NOT name it") : "could not be read")"

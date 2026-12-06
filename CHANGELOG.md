@@ -3,6 +3,116 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.4.7
+
+**iPhone OS 2 reached installd for the first time**
+
+10.4.4 opened the gate and the first run through it went further into iPhone OS 2 installation than anything has:
+
+```
+installd said: Status = CreatingStagingDirectory;  +5
+               Status = StagingPackage;            +10
+               Status = ExtractingPackage;         +15
+               Status = InspectingPackage;         +20
+               Status = PreflightingApplication;   +30
+               Status = VerifyingApplication;      +40
+               Error = ApplicationVerificationFailed
+```
+
+- Six stages. **lt-install loaded and ran on 2.2.1**, which confirms 10.4.2's classic-binding work on device. installd
+  staged, extracted, inspected and preflighted the package, then refused at the last step -- the signature check,
+  which is AppSync's job to satisfy.
+- The controls in the same log say the rest: a signed, dynamically linked helper `runs (exit 0)`, the same helper
+  unsigned is `refused by the page check`. That kernel takes an ad-hoc signature and kills an unsigned binary.
+- The app itself is not the problem. `code for armv6; needs iOS 2.0`, signature rebuilt with SHA-1 over its own
+  bytes, and `byte-for-byte what was sent (1606000 bytes)` on the device. Right vintage, right architecture, valid
+  signature. It installs by hand, shows up, and will not open -- which leaves **registration**, the one thing the
+  hand-written path cannot do and the thing installd would have done.
+
+**So: get AppSync into installd on iPhone OS 2**
+- The probe got halfway: `libappsync.dylib present (134624 bytes), installd's job could not be read`. The library is
+  baked in. What we could not read was the launchd job that tells dyld to insert it.
+- **The restriction fix was gated to iOS 4 and up.** It renames the empty `__RESTRICT` section that makes dyld drop
+  every `DYLD_*` variable, it is proven on iOS 6, and `major >= 4` meant it never even looked on 2.2.1 -- the same
+  oversight 10.4.4 fixed one gate earlier, written when nothing could get this far. It looks on iPhone OS 2 now.
+  Looking costs nothing: a device without the marker is reported and left untouched.
+- **And on iPhone OS 2 the edited installd is signed again before anything is written.** That kernel is older than
+  `cs_enforcement_disable` and hashes every page as it is touched, so sixteen renamed bytes would have it killed at
+  its first page, and a dead installd is worse than one that refuses. If the signature cannot be made, installd is
+  left exactly as it was.
+- The probe now says *why* the job could not be read -- missing, or there and unparsable -- and if neither path
+  exists, what is actually in LaunchDaemons with "install" in its name. On that version installd may simply not be
+  a launchd job, and that is a different answer needing a different fix.
+- `launchctl stop` is checked rather than assumed, for the same reason.
+
+## Halcyon 10.4.6
+
+**Office Jerk, and every app smaller than the screen that makes two GL contexts**
+
+The report had it in full:
+
+```
+[gles-angle] frame buffer 640x960 -> 320x480: rebuilding its IOSurface   (first context, right)
+[gles]       present target -> base=0x09065000 320x480 (change #1 at frame 0)
+[gles-angle] context api=1 ... OpenGL ES 1.1                             (second context)
+[gles-angle] frame buffer 320x480 -> 640x960: rebuilding its IOSurface   (undoing it)
+...
+[mbxshim] present tally: ok=600 failed=0
+[gles]   drawable mean rgb = 0,0,0
+```
+
+- Office Jerk is a **320×480 app on a 640×960 iPhone 4**. There is one frame buffer surface per process, but the
+  code that builds it runs once per **context** and sizes everything from the panel. So the first context correctly
+  shrank the surface to the drawable the guest declared, and the second put it straight back.
+- After that all 600 of its presents aimed at a 320×480 target inside a 640×960 surface. Every one reported fine.
+  The screen was black while the game ran perfectly underneath -- 13 frames a second, textures loaded, sixteen
+  triangle strips a frame.
+- **This is a class, not one game.** Any app smaller than the panel that makes a second context goes the same way,
+  which is why "games that used to work stopped" looked like it depended on the game.
+- Patch 0027 fixed the mirror image of this a while back: a surface stuck at 320×480 that nothing could grow, *"the
+  corner-of-the-screen frame and the black screen both"*. Growing it is right when the guest asks for a bigger
+  drawable and wrong when it asks for a smaller one. **Patch 0056** remembers the size the guest actually declared
+  and starts a later context from it -- surface, charge, depth buffer, readback and viewport together, since they
+  all have to agree. Before the guest declares one, nothing changes: a full-size app is built exactly as before.
+
+## Halcyon 10.4.5
+
+Three reports on an iPhone 4, ten apps between them, and the headline is that **almost everything ran**: Minecraft PE,
+SimCity Deluxe, Kick It, iFile, Amazon, Shazam, Safari, Mail, Kitten Cat Simulator and NFL Pro 2013 all launched,
+with **not one GL refusal** in most of their sections.
+
+**Minecraft PE runs, and 10.4.3 was wrong about why**
+- `57.8 frames/s` at 100 s, `55.4` at 110 s, `55.3` at 120 s, memory flat at ~1290 MB. With graphics capture **off**
+  and Finish hidden passes **off**.
+- So the readback theory in 10.4.3 is dead. The toggle built to test it reported no, which is what a test is for.
+- The build jumped 10.4 to 10.4.4 in one go, so everything in 10.4.2 and 10.4.3 arrived together. The strongest
+  candidate is **patch 0049**, the per-context PVRTC decision from 10.4.2: the log shows `PVRTC stays compressed`
+  three times, once per context, which is exactly what 0049 changed from a once-per-process guess. Not claimed as
+  proven -- there is no A/B for it.
+
+**Patch 0052 did not fire. Not once, in any of the three.**
+- NFL Pro 2013 still has three framebuffers claimed as the screen's, and its offscreen passes still land there --
+  which is the white box over the lower half of its field.
+- The guess 0052 rested on was that the app attaches a colour renderbuffer and gives it storage afterwards, so
+  storage arriving would disprove the claim. This app never gives that renderbuffer storage at all. The patch stays,
+  because an app with that order would still hit it, but it is not NFL's bug.
+
+**So the log gets to choose the next fix (patch 0055), rather than another guess**
+- The design note behind all of this says two things: *"Exactly one of the guest's framebuffers is the drawable"* and
+  *"telling them apart needs no guesswork"*. Three are claimed at once, so one of those is wrong, and which one
+  decides the fix. The claim line now names the renderbuffer behind it and counts the claims standing. Three claims
+  on one renderbuffer means only the newest should stand. Three claims on three renderbuffers means the whole test
+  is wrong and the answer has to come from CoreAnimation, which is what gives the real drawable its storage.
+- SimCity Deluxe's black squares got as far as `decoded 0x8b96 16x16 -> mean rgba 255,255,255,255 (FLAT WHITE --
+  decode produced nothing)` -- a paletted ES 1.1 texture. But an engine keeping a small white texture to push
+  solid-colour quads through one shader decodes to exactly that line with nothing wrong, and the report says itself
+  that it cannot tell the two apart. The palette can: a real one has entries that differ, a failed read is the same
+  four bytes all the way down. The line now says which.
+
+**Fixed**
+- `finishOffscreen` was missing from the report's settings line, so whether Finish hidden passes was on had to be
+  worked out from a stray log line. Added.
+
 ## Halcyon 10.4.4
 
 One change, and it is the other half of 10.4.2's iPhone OS 2 work. 10.4.2 made the install helpers loadable on 2.x
