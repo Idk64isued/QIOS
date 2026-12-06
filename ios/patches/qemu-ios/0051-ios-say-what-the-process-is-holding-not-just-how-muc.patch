@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 09:40:00 -0700
+Subject: [PATCH] ios: say what the process is holding, not just how much
+
+The host app's ten-second line carries one memory figure, the whole
+process, and six reports' worth of it could not answer the question
+they all raise. An iPhone 4 on iOS 6:
+
+  [ltm  10s] cpu 118% of one core,  0.2 frames/s,  685 MB, thermal fair
+  [ltm  40s] cpu 111% of one core,  1.2 frames/s, 1104 MB, thermal serious
+  [ltm 110s] cpu 108% of one core, 23.3 frames/s, 1359 MB, thermal serious
+
+674 MB in a hundred seconds reads as a leak, and was reported as one.
+It is not. The process is charged only for the guest RAM pages the
+guest has touched, so that figure climbs through a boot and levels off
+at the device's RAM -- 512 MB on an iPhone 4 -- and the JIT's code
+cache fills to its own 256 MB beside it. The two ceilings account for
+the climb with nothing left over. Neither was in the log, so the only
+way to know was to know.
+
+The GL cap was suspected, wrongly, for the same reason: the one line
+that had the answer (65 MiB of 512) was printed once, hours earlier,
+and had to be grepped for.
+
+So, two numbers a host cannot get from the system:
+
+  qemu_ios_gl_memory()       what the GL bridge holds right now --
+                             gles_held_bytes for every texture level,
+                             renderbuffer and drawable, gles_buffer_bytes
+                             for every buffer object, the pair
+                             gles_budget_ok already weighs on each
+                             allocation and never said out loud.
+  qemu_ios_guest_ram_bytes() the emulated device's RAM, so the host can
+                             name the ceiling its footprint is climbing
+                             toward instead of watching it climb.
+
+The C API's minor version goes to 4.
+
+Which build answers the first matters. gles-host.c is compiled three
+times -- CGL, ANGLE (gles-host-angle.c) and the iPhone's own ES 3.0
+(gles-host-es3.c) -- and each copy keeps its own counters, so the
+accessor forwards the way gles_host_stats does. Without that a boot on
+ANGLE, which is the default, would read the CGL build's zeroes and the
+line would report that the GPU holds nothing at all. Before the machine
+is up the renderer is not chosen yet and no copy can be told from
+another, so both calls report 0 rather than one build's figures.
+
+---
+diff --git a/contrib/ios-app/qemu-ios-ui.c b/contrib/ios-app/qemu-ios-ui.c
+index 7c3c2bc..06f27ef 100644
+--- a/contrib/ios-app/qemu-ios-ui.c
++++ b/contrib/ios-app/qemu-ios-ui.c
+@@ -1157,3 +1157,22 @@ uint64_t qemu_ios_release_guest_memory(void)
+     }
+     return released;
+ }
++
++uint64_t qemu_ios_guest_ram_bytes(void)
++{
++    RAMBlock *block;
++    uint64_t bytes = 0;
++
++    if (!qemu_ios_ui_ready()) {
++        return 0;
++    }
++    RCU_READ_LOCK_GUARD();
++    /* The same blocks qemu_ios_release_guest_memory() counts, so the two figures agree: anonymous RAM this process
++     * is charged for, not the file-backed mappings. */
++    RAMBLOCK_FOREACH(block) {
++        if (block->host && block->fd < 0) {
++            bytes += block->max_length;
++        }
++    }
++    return bytes;
++}
+diff --git a/contrib/ios-app/qemu-ios-ui.h b/contrib/ios-app/qemu-ios-ui.h
+index d7f87d0..cb9c808 100644
+--- a/contrib/ios-app/qemu-ios-ui.h
++++ b/contrib/ios-app/qemu-ios-ui.h
+@@ -154,6 +154,15 @@ void qemu_ios_ui_input_later(void (*fn)(void *), void *opaque);
+ void qemu_ios_set_foreground(bool foreground);
+ /* Hands an abandoned copy's guest RAM back to the system (its pages mapped afresh); returns the bytes released. */
+ uint64_t qemu_ios_release_guest_memory(void);
++/*
++ * The emulated device's RAM, in bytes: the anonymous blocks this process pays for, which is what
++ * qemu_ios_release_guest_memory() would hand back. 0 before the machine exists.
++ *
++ * A host that watches its own footprint needs this to read that figure at all. The process is only charged for the
++ * pages the guest has touched, so the footprint climbs through most of a boot and then levels off, and without the
++ * ceiling named the climb is indistinguishable from a leak. It is not a leak: it stops here.
++ */
++uint64_t qemu_ios_guest_ram_bytes(void);
+ 
+ /*
+  * Save the machine to `path`, so the next launch can restore instead of
+diff --git a/contrib/macos-app/qemu-macos-extras.c b/contrib/macos-app/qemu-macos-extras.c
+index 0edc9b8..1756810 100644
+--- a/contrib/macos-app/qemu-macos-extras.c
++++ b/contrib/macos-app/qemu-macos-extras.c
+@@ -778,6 +778,20 @@ int qemu_ios_gles_contexts(void)
+     return qemu_ios_ui_ready() ? gles_host_context_count() : 0;
+ }
+ 
++extern void gles_host_memory(uint64_t *objects, uint64_t *buffers);
++void qemu_ios_gl_memory(uint64_t *objects, uint64_t *buffers)
++{
++    uint64_t o = 0, b = 0;
++
++    /* Before the machine is up, which build of the bridge a boot will use is not settled yet, so the three sets of
++     * counters cannot be told apart: 0 rather than another build's figures. */
++    if (qemu_ios_ui_ready()) {
++        gles_host_memory(&o, &b);
++    }
++    if (objects) *objects = o;
++    if (buffers) *buffers = b;
++}
++
+ /* hw/arm/guest-package.c; its own lock, so no BQL or ready check needed. */
+ extern bool guest_pkg_last_report(int64_t *serial, int32_t *result);
+ extern int32_t guest_pkg_gles_protocol(int64_t *serial);
+diff --git a/contrib/macos-app/qemu-macos-extras.h b/contrib/macos-app/qemu-macos-extras.h
+index e21e9ee..92c47bc 100644
+--- a/contrib/macos-app/qemu-macos-extras.h
++++ b/contrib/macos-app/qemu-macos-extras.h
+@@ -109,13 +109,24 @@ int32_t qemu_ios_gles_protocol(int64_t *serial);
+ 
+ /* Live host GL contexts cannot be included in a snapshot. */
+ int qemu_ios_gles_contexts(void);
++/*
++ * Bytes the GL bridge is holding right now, against the cap it printed at startup ("GL objects may hold N MiB"):
++ * `objects` is every texture level, renderbuffer and drawable, `buffers` every buffer object. Either pointer may be
++ * NULL, and both read 0 before the machine is up. Safe from any thread: two counters read without the BQL, for a
++ * log line and not for a decision.
++ *
++ * A host app learns its whole footprint from the system and nothing about its shape. These two tell it whether a
++ * process that has grown too big is holding textures -- where a smaller cap, or eviction, is the answer -- or has
++ * grown somewhere else, where lowering the cap only makes the guest draw worse and fixes nothing.
++ */
++void qemu_ios_gl_memory(uint64_t *objects, uint64_t *buffers);
+ /* Loaded Mach-O UUID; NULL if unavailable. */
+ const char *qemu_ios_build_id(void);
+ 
+ /* This C API's version, major << 16 | minor. A minor bump only adds entry points;
+  * a major bump removes or changes one, and a host built for another major refuses
+  * the dylib. */
+-#define QEMU_IOS_API_VERSION ((2u << 16) | 3u)
++#define QEMU_IOS_API_VERSION ((2u << 16) | 4u)
+ uint32_t qemu_ios_api_version(void);
+ 
+ /* Machine controls. */
+diff --git a/hw/arm/gles-host-angle.c b/hw/arm/gles-host-angle.c
+index a38d49b..480d58c 100644
+--- a/hw/arm/gles-host-angle.c
++++ b/hw/arm/gles-host-angle.c
+@@ -8,6 +8,7 @@
+ #define GLES_HOST_ANGLE 1
+ #define gles_host_call gles_angle_host_call
+ #define gles_host_stats gles_angle_host_stats
++#define gles_host_memory gles_angle_host_memory
+ #define gles_host_set_allowed gles_angle_host_set_allowed
+ #define gles_host_reset gles_angle_host_reset
+ #define gles_host_context_count gles_angle_host_context_count
+diff --git a/hw/arm/gles-host-es3.c b/hw/arm/gles-host-es3.c
+index 063d28e..d4aa071 100644
+--- a/hw/arm/gles-host-es3.c
++++ b/hw/arm/gles-host-es3.c
+@@ -10,6 +10,7 @@
+ #define GLES_HOST_NATIVE_ES3 1
+ #define gles_host_call gles_es3_host_call
+ #define gles_host_stats gles_es3_host_stats
++#define gles_host_memory gles_es3_host_memory
+ #define gles_host_set_allowed gles_es3_host_set_allowed
+ #define gles_host_reset gles_es3_host_reset
+ #define gles_host_context_count gles_es3_host_context_count
+diff --git a/hw/arm/gles-host-stub.c b/hw/arm/gles-host-stub.c
+index d708c8c..94b147f 100644
+--- a/hw/arm/gles-host-stub.c
++++ b/hw/arm/gles-host-stub.c
+@@ -27,6 +27,13 @@ void gles_host_stats(uint64_t *draws, uint64_t *presents)
+     *presents = 0;
+ }
+ 
++/* No host GL, so nothing is held. */
++void gles_host_memory(uint64_t *objects, uint64_t *buffers)
++{
++    *objects = 0;
++    *buffers = 0;
++}
++
+ /* Nothing to gate when there is no host GL in the first place. */
+ void gles_host_set_allowed(bool allowed)
+ {
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index c9222f6..8fb9670 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -998,6 +998,7 @@ typedef struct {
+ static bool gles_on_angle;
+ int64_t gles_angle_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc, const uint32_t *args);
+ void gles_angle_host_stats(uint64_t *draws, uint64_t *presents);
++void gles_angle_host_memory(uint64_t *objects, uint64_t *buffers);
+ void gles_angle_host_set_allowed(bool allowed);
+ void gles_angle_host_reset(void);
+ int gles_angle_host_context_count(void);
+@@ -1019,6 +1020,7 @@ bool gles_angle_host_available(void);
+ static bool gles_on_es3;
+ int64_t gles_es3_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx, uint32_t argc, const uint32_t *args);
+ void gles_es3_host_stats(uint64_t *draws, uint64_t *presents);
++void gles_es3_host_memory(uint64_t *objects, uint64_t *buffers);
+ void gles_es3_host_set_allowed(bool allowed);
+ void gles_es3_host_reset(void);
+ int gles_es3_host_context_count(void);
+@@ -10744,6 +10746,24 @@ void gles_host_stats(uint64_t *draws, uint64_t *presents)
+     *presents = gh.presents;
+ }
+ 
++/*
++ * The two counters gles_budget_ok weighs, for a host that reports its memory. The iOS app's log prints one figure
++ * for the whole process, which cannot tell "the GPU is holding 600 MiB of textures" from "the emulator itself
++ * grew" -- and those two want opposite fixes: a smaller cap, or less of everything else. Which build answers
++ * matters, because each of the three keeps its own counters: a boot on ANGLE must not be told the CGL build's
++ * zeroes.
++ *
++ * Read from the host's sampler thread without the BQL. A read that crosses a charge is harmless here: the number
++ * is for a log line ten seconds wide, not for a decision.
++ */
++void gles_host_memory(uint64_t *objects, uint64_t *buffers)
++{
++    GLES_ON_ANGLE_VOID(gles_angle_host_memory(objects, buffers));
++    GLES_ON_ES3_VOID(gles_es3_host_memory(objects, buffers));
++    *objects = qatomic_read(&gles_held_bytes);
++    *buffers = qatomic_read(&gles_buffer_bytes);
++}
++
+ #ifndef GLES_HOST_ANGLE
+ static char *gles_get_renderer(Object *obj, Error **errp)
+ {
+diff --git a/include/hw/arm/guest-services/gles.h b/include/hw/arm/guest-services/gles.h
+index c6ad971..d155890 100644
+--- a/include/hw/arm/guest-services/gles.h
++++ b/include/hw/arm/guest-services/gles.h
+@@ -420,6 +420,10 @@ void qc_gles_dump_stats(void);
+ int64_t gles_host_call(CPUState *cpu, uint32_t slot, uint32_t ctx,
+                        uint32_t argc, const uint32_t *args);
+ void gles_host_stats(uint64_t *draws, uint64_t *presents);
++/* Bytes the bridge is holding: `objects` every texture level, renderbuffer and drawable, `buffers` every buffer
++ * object, both against the cap the bridge printed at startup. For a host that wants to show where its memory went:
++ * one process-wide figure cannot tell GL apart from everything else. */
++void gles_host_memory(uint64_t *objects, uint64_t *buffers);
+ void gles_host_reset(void);
+ int gles_host_context_count(void);
+ /* Every refusal the bridge makes, by name ("surface:A008", "teximage:0x1906/0x8033",
+-- 
+2.43.0

@@ -3,6 +3,170 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.4.3
+
+One report with graphics capture on, four games in it, and it answered more than it was sent to answer. **Minecraft PE
+did not crash.** It ran for ninety seconds at 35-45 frames a second, and the reason it ran is the most useful thing in
+the log.
+
+**Minecraft PE runs when a diagnostic accidentally synchronises for it**
+- The run: `33.0 frames/s` at 110 s, `44.4` at 140 s, `44.8` at 170 s, memory flat at ~1327 MB throughout. Same build
+  and same settings as the launch crash, except graphics capture was on.
+- What capture does at the moment a hidden render target is unbound is read the whole thing back to report what it
+  contains. Upstream's own comment on that code: *"Diagnostic readback stalls the GPU; never do it during normal
+  play."* A readback **finishes the pass** as a side effect.
+- ES orders a render-to-texture against a later sample of it within one drawing context only. Across contexts in a
+  share group the producer has to flush first, and these guests do work that way -- this Minecraft session ran two
+  contexts, one of which did every present. So the diagnostic has been supplying a synchronisation the bridge does
+  not.
+- **Patch 0053** supplies just the synchronisation at the same point, without the allocation, the million-pixel
+  averaging loop or the log line: Settings ▸ Graphics ▸ **Finish hidden passes** (Off / Nudge / Wait). "Wait" is the
+  faithful version of what capture was doing and the one to try first. This is a test, not the fix -- if it holds, the
+  fix is narrower still, a flush when a shared object changes hands rather than on every unbind.
+
+**NFL Pro 2013 drew nothing, and the capture named the bug outright**
+```
+DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741824, status 0x8cd6) -- this draw produces nothing
+  then: glBindFramebuffer(0) with fb 2 bound  [the drawable]
+  then: glBindFramebuffer(0) with fb 1 bound  [the drawable]
+  then: glBindFramebuffer(0) with fb 3 bound  [the drawable]
+glDrawElements(ES2)(mode=0x4, count=6) -> GL error 0x506
+```
+- All three of its framebuffers meant "the screen", so all three resolved to the screen's own framebuffer, their own
+  attachments were skipped the way the screen's are, and the screen's private attachments do not suit another app's
+  passes. Incomplete, and every draw `0x506` into nothing. `1073741824` is `0x40000000`, the private range kept for
+  the screen's objects, which a guest should never reach.
+- The bridge decides a framebuffer means the screen when a colour renderbuffer with no GL storage is attached to it,
+  because that is what the screen's renderbuffer looks like -- its storage comes from outside GL. **ES is perfectly
+  happy for an app to attach a renderbuffer first and size it afterwards**, and then that decision is made before the
+  evidence against it exists. The `glRenderbufferStorage` that follows already knows what it means ("Storage through
+  GL means this is NOT the drawable") but only for the next decision, never the one already made.
+- And nothing could take it back. `gles_replay_pending` returns early while the name still means the screen, and the
+  one caller that could have disproved it is gated on the opposite -- so the comment describing that self-correction
+  described a path that cannot be reached. A framebuffer claimed in error stayed claimed for the life of the context.
+- **Patch 0052** withdraws the claim when the app gives that renderbuffer storage, and replays the attachments made
+  while it stood. Only that framebuffer, and a real screen renderbuffer can never match because it never passes
+  through `glRenderbufferStorage` at all. The rotation case patch 0031 exists for is untouched.
+- Minecraft, Kitten Cat Simulator, Wipeout 2 and SpringBoard each had **zero** framebuffers claimed this way in the
+  same run, so this is one app's call order rather than a general regression -- but any app with that order hits it,
+  which is one answer to games that used to work and stopped.
+
+**Measured**
+- **The memory ceiling, confirmed on the device.** 616 MB up to 1745, then flat for two minutes: 1743, 1743, 1743,
+  1745, 1745, 1745, 1746, 1746, 1746, 1750. GL climbed 65 → 192 → 257 → 334 → 384 MiB as four apps' contexts piled
+  up; 512 of guest RAM + 256 of code cache + 384 of GL ≈ 1150, and QEMU, ANGLE, Metal and the app make up the rest.
+  10.4.2 argued this; this run measures it.
+- **Graphics memory set to 512 stops eviction from ever running.** Not one "let go of" line in the log, and all seven
+  GL contexts from closed apps were still alive at the end. At the 320 default the cap is reached and memory is
+  handed back. A higher setting is not a free one.
+- **Wipeout 2 is not degrading, it is flat-slow.** 222 seconds of it: 4.7, 10.0, 13.6, 1.9, 4.2, 4.0, 5.5, 4.3, 3.7,
+  2.5, 1.4, 2.6, 5.0, 6.4, 6.1, 7.6, 6.9, 5.5, 3.1, 5.9, 6.7, 6.4, 6.3 frames a second. No trend, memory flat, and
+  the CPU pinned at ~105% of one core. **Minecraft reached 44 fps in the same session at the same `thermal serious`**,
+  so heat is not the ceiling here either -- which walks back part of what 10.4.2 said about the Wipeout slowdown.
+  Wipeout 2 is CPU-bound, and whatever makes Wipeout 1 feel worse over time was not in this run.
+
+**Fixed**
+- **The log stops filling with one sentence.** 6182 of this report's 13157 lines were the hidden-target diagnostic,
+  3788 of them character for character identical -- 47% of a 1.2 MB log saying nothing new, the same shape as the
+  line that reached eight million copies in update 80. Patch 0054 says the reading when it changes, per framebuffer,
+  and says how many unbinds the old one held for. Replayed over the real log: 6182 lines become 1194, nothing lost.
+  The readback itself is unchanged; capture is a diagnostic mode and the measurement is the point.
+
+## Halcyon 10.4.2
+
+Five devices tested. Mostly measurement, and one small change that may turn out not to be small: Control 2 answered
+the question this project has been circling since November, and the fix for it is four lines of layout. The other
+half of this update is the log learning to answer two questions it kept provoking -- where the memory went, and why a
+game that ran well a minute ago is crawling -- both of which cost a day of looking for a leak that was never there.
+
+**The helpers are classic-linked now, and that is the iPhone OS 2 answer**
+- Control 2, on 2.2.1: `dyld: unknown required load command 0x80000022`. That is `LC_DYLD_INFO_ONLY`, the compressed
+  binding format that arrived with iPhone OS 3.1. **The signature was never the problem.** DP 6 onwards read a
+  signed-static helper running beside an unsigned-dynamic one as "dynamic is refused", when it was three differences
+  at once; 10.3 signed them, which left dyld as the only one, and dyld said so in its own words.
+- `build.py` emits **classic binding** instead: a symbol table of undefined externals, an indirect symbol table, and
+  a section typed `S_NON_LAZY_SYMBOL_POINTERS`. Every dyld these devices ship reads it, 1.x through 6, so there is no
+  second format to keep -- and upstream had written this down already ("2.x/3.0 dyld needs classic relocations",
+  FirmwareKit's `Activation.swift`). The 43 emulated tests pass and the build still reproduces byte for byte.
+- So `lt-install` should load on 2.2.1 now, and with it the device's own installer -- the route that already works
+  on iOS 3, 4 and 5. Control 3 stays in for one more run to confirm the signature is still needed (it answered
+  `exit 137`, killed, which says it is).
+
+**The device installer works on iOS 3**
+- `installd installed Wattpad ... in 1 s` on the iPhone 3GS 3.1.3, and `installd installed ROBLOX_Mobile ... in 1 s`
+  on the iPad 3.2. A whole iOS version off the hand-written path, in one second, with no restart.
+
+**Cover art works on iPhone OS 2**
+- `ArtworkDB now holds 1 cover(s)`, and the iPod touch 2G drew the album art for Stand By Me. First time this project
+  has shown a cover on a first-generation library.
+
+**Fixed**
+- **The Home screen shows an install happening again.** installd does not put that icon up by itself -- the agent's
+  `dlicon` does, and the Mac app raises its own on every install. This app had stopped raising it on iOS 4 and later,
+  after a hand-written install left the blank placeholder standing for good (Doodle Jump on 4, Subway Surfers and
+  Netflix on 5). That only happens when nothing tells SpringBoard the download finished, which is exactly what
+  installd does tell it -- so the icon goes up wherever installd is doing the work, and the hand-written fallback
+  takes it down itself. The add is awaited before the cancel can run, which is the ordering bug upstream warns about.
+- **The decoder says what it refused.** Patch 0047 put a line number on iPhone OS 2's silence -- `ipod_touch_amc.c:477`
+  -- and that line is the check on the shape of the AAC parameter block. The shapes it knows were read off later
+  releases. Patch 0050 reports what 2.x actually wrote: the program, the form expected and found, the rate index and
+  all twelve bytes. One more run says whether 2.x simply uses another form.
+
+**There is no memory leak, and the log now says so before anyone has to ask**
+- The footprint on the iPhone 4 run climbed 674 MB in a hundred seconds -- 685 to 1359 -- and Wipeout felt slower the
+  longer it ran. Both looked like one thing. They are two, and neither is a leak.
+- **The climb is two ceilings being reached.** The app is charged for a guest RAM page only once the guest touches
+  it, so the figure grows through most of a boot and stops at the device's RAM: **512 MB** on an iPhone 4. The JIT's
+  code cache fills to its own **256 MB** beside it (`jc-flush 16286` over 4.9 million blocks translated: full). 512 +
+  256 + the 65 MiB of GL + QEMU, ANGLE, Metal and the app itself comes to about 1340. Measured: 1359. It adds up with
+  nothing left over, and every part of it is bounded.
+- The long run proves it from the other side: the iPod touch 2G session is **seven minutes** and wobbles between 810
+  and 950 MB, ending about where it began. A leak does not go down. That one does, repeatedly.
+- **The slowdown is heat.** The same run flips to thermal *serious* at the 40-second mark and stays there. Through it
+  the CPU figure never lets up -- pinned near 108% of a core -- while the frame rate falls apart. That is the shape of
+  a throttled clock, not of slower code: the percentage is of a slower core. Our own code slowing down would take the
+  CPU figure with it.
+- **Patch 0051** adds the two numbers a host cannot get from the system: what the GL bridge is holding, and the RAM of
+  the device being emulated. The ten-second line now carries `(gl N MB)`, and one line early in each run names the
+  ceiling the footprint is climbing toward, so growth toward a known number is never read as growth without end
+  again. Each of the three builds of the bridge keeps its own counters, so the accessor forwards the way
+  `gles_host_stats` does -- without that a boot on ANGLE, the default, would have reported that the GPU holds nothing.
+- **A thermal change gets its own line**, at the moment it happens, with what the level does to the emulator said the
+  first time it is reached. Finding this before meant comparing two lines ten seconds apart and knowing what to look
+  for.
+
+**Corrected**
+- 10.4.2's first draft of these notes said the 1359 MB run was the app being killed, and tied it to Minecraft. Both
+  were wrong, and the logs say so plainly. The app was not killed: that log carries on past 1359 MB and ends with the
+  guest back at `in front: com.apple.springboard`, still writing accounting windows. The 20-second previous session
+  ends with `background: saving the device` and a snapshot write -- a clean backgrounding. And none of the five
+  reports is a Minecraft session at all; the app in front during the climb was **B612**. The `Despicable Me: Minion
+  Rush` line in all five is a saved compatibility note, not something those runs did.
+- **Graphics memory was never Minecraft's problem** stands: at the 512 MB cap the GL side held **65 MiB**. The crash
+  itself is still open, and no log in this set caught it.
+
+## Halcyon 10.4.1
+
+Purplish rendered Wipeout 2 correctly with its textures still compressed, on the same ANGLE we use, and its log
+said which context it asked. That is the answer to the question 10.4 could only narrow.
+
+- **Native PVRTC is asked of each context now, not decided once for the whole app** (patch 0049). Two bugs, both
+  visible against another implementation doing it right:
+  - The answer was cached in a single static, so whichever context ran first decided for every context after it.
+    That is wrong on its own, with or without any renderer check.
+  - ANGLE was refused by name. But ANGLE makes two kinds of context here -- an ES 1.1 one for ES 1.1 guests,
+    emulated over its own core, and an ES 3.0 one for ES 2.0 guests -- and Purplish's
+    `[gles-pvrtc] ES3 host context has GL_IMG_texture_compression_pvrtc: PVRTC stays compressed` is the second of
+    those, rendering correctly. 0036's own guess was that compressed formats do not survive ANGLE's ES 1.1 trip;
+    that now looks right, and it is the only case still refused.
+
+  So an ES 2.0 game with "Smaller textures" on gets its artwork at full depth and an eighth of the memory, instead
+  of decoded and halved to 4 bits a channel. That is the colour problem on those titles gone, rather than reduced.
+  ES 1.1 games still decode, and patch 0048's quantisation is what carries them.
+
+  Worth saying plainly: this was not reasoning. Three mechanisms were ruled out in ANGLE's own source last night
+  and the real one came from watching something else succeed.
+
 ## Halcyon 10.4
 
 A graphics audit against upstream. The headline it produced was wrong and the check that disproved it is the useful

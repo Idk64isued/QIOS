@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 10:15:00 -0700
+Subject: [PATCH] ios: a way to end an offscreen pass, to test what the
+ diagnostic was doing by accident
+
+Minecraft PE crashed on launch. With graphics capture switched on, the
+same build and the same settings otherwise, it ran ninety seconds at
+35-45 fps:
+
+  [ltm 110.4s] cpu 104% of one core, 33.0 frames/s, 1323 MB, thermal serious
+  [ltm 140.5s] cpu 104% of one core, 44.4 frames/s, 1328 MB, thermal serious
+  [ltm 170.5s] cpu  81% of one core, 44.8 frames/s, 1327 MB, thermal serious
+
+Capture sets IT_GLES_VERBOSE, and what that does at the moment an
+offscreen framebuffer is unbound is read the whole target back to
+report what it contains. The comment above it says "Diagnostic
+readback stalls the GPU; never do it during normal play" -- and a
+readback finishes the pass as a side effect. So the diagnostic has
+been supplying a synchronisation the bridge does not, and that is why
+the game runs with it on.
+
+ES orders a render-to-texture against a later sample of it within one
+context only. Across contexts in a share group the producer must flush
+before the consumer binds the object, and these guests do work that
+way: the Minecraft session ran two contexts, one of which did every
+present.
+
+IT_GLES_FINISH_OFFSCREEN supplies just the synchronisation at the same
+point -- 1 glFlush, 2 glFinish -- without the allocation, the
+million-pixel loop or the log line, so the theory can be tested at a
+few microseconds a pass instead of a readback a pass. Off by default.
+
+This is a probe, not the fix. If it holds, the fix is narrower still:
+a flush when a shared object changes hands, not on every unbind. But
+the probe says whether the theory is right before anything is built on
+it, which is cheaper than building the narrow version on a guess.
+
+---
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index ed38c7f..4d8d64a 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -1552,6 +1552,39 @@ static bool gles_is_drawable(uint32_t name)
+                                           GUINT_TO_POINTER(name));
+ }
+ 
++/*
++ * Experimental: how firmly to end an offscreen pass when the guest unbinds it. 0 (the default) not at all, 1
++ * glFlush, 2 glFinish. IT_GLES_FINISH_OFFSCREEN.
++ *
++ * ES orders a render-to-texture against a later sample of it only within one context. Across contexts in a share
++ * group the producer must flush before the consumer binds the object, and these guests do work that way -- a
++ * Minecraft PE session here ran two contexts, one of which did every present.
++ *
++ * The reason to suspect this at all is an accident. IT_GLES_VERBOSE reads the whole target back at exactly this
++ * point to report what it contains, and a readback finishes the pass as a side effect. Minecraft PE crashed on
++ * launch with that diagnostic off and ran ninety seconds at 35-45 fps with it on, same build and same settings
++ * otherwise. So the readback was supplying a synchronisation the bridge does not, and this setting supplies it
++ * for a few microseconds instead of a full readback and a million-pixel loop. If that is the whole story the
++ * right fix is narrower still -- a flush when a shared object changes hands, not on every unbind -- but this
++ * says whether the story is right before anything is built on it.
++ */
++static unsigned gles_finish_offscreen(void)
++{
++    static unsigned mode = UINT_MAX;
++
++    if (mode == UINT_MAX) {
++        const char *v = getenv("IT_GLES_FINISH_OFFSCREEN");
++        int n = v ? atoi(v) : 0;
++
++        mode = (n < 0 || n > 2) ? 0 : (unsigned)n;
++        if (mode) {
++            fprintf(stderr, "[gles] offscreen passes end with %s (IT_GLES_FINISH_OFFSCREEN=%u)\n",
++                    mode == 1 ? "glFlush" : "glFinish", mode);
++        }
++    }
++    return mode;
++}
++
+ static GLuint gles_host_fbo(uint32_t name)
+ {
+     return gles_is_drawable(name) ? gh.fbo : name;
+@@ -9883,6 +9916,19 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+          * symptom is whatever samples it later looking wrong, arbitrarily far
+          * away. The mean is enough to tell "the scene" from "the clear color".
+          */
++        /*
++         * The offscreen pass is over as far as the guest is concerned, and whatever samples its result next may be
++         * another context in the share group. Settings > Finish offscreen passes.
++         */
++        if (gh.offscreen_draws_here && !gles_is_drawable(gh.bound_framebuffer)) {
++            unsigned how = gles_finish_offscreen();
++
++            if (how == 1) {
++                glFlush();
++            } else if (how == 2) {
++                glFinish();
++            }
++        }
+         /* Diagnostic readback stalls the GPU; never do it during normal play. */
+         if (gh.offscreen_draws_here && getenv("IT_GLES_VERBOSE") &&
+             atoi(getenv("IT_GLES_VERBOSE")) > 0 &&
+-- 
+2.43.0

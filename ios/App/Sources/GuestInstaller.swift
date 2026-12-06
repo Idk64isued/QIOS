@@ -124,24 +124,46 @@ extension GuestAgent {
         if let files = info["CFBundleIconFiles"] as? [String] { declaredIcons += files }
         if let one = info["CFBundleIconFile"] as? String { declaredIcons.append(one) }
         declaredIcons = declaredIcons.filter { !$0.isEmpty }
-        // The Home screen's "Waiting…" icon while the app is copied in (the agent's dlicon, SpringBoard's own download
-        // placeholder), as the Mac app raises it; dropped when the install ends, and the real icon takes its place.
+        // The Home screen's install icon: the agent's dlicon, which is what actually draws it.
+        //
+        // installd does NOT put one up by itself. The Mac app raises its own on every install and says so where it
+        // cannot -- "without it (the iPad, a v1 agent) installd shows no icon and nothing is lost"
+        // (AppInstallPipeline.swift) -- so the dimmed icon that fills as it goes is the host's doing, not
+        // SpringBoard's. This app had stopped raising it on iOS 4 and later, which is why installs there show
+        // nothing at all.
         let safe = bundleID.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_" }
         let placeholder = "qemu-install-" + safe
         var raised = false
-        // iOS 4 and later keep a download placeholder tied to a bundle ID, and an app that arrives our way (no
-        // installd, so no "download finished" for SpringBoard) took the placeholder's blank white icon for good:
-        // Doodle Jump on iOS 4, Subway Surfers and Netflix on iOS 5. There the placeholder is skipped, and one left by
-        // an earlier install is taken down first.
-        if major >= 4 {
-            if ops.contains("dlicon") {
-                _ = await request("dlicon cancel \(placeholder)")
-                // Installs before update 52 tagged the placeholder with the bundle ID itself; one of those left
-                // standing shadows the app's real icon (a white box, sometimes with a stuck badge), so it goes too.
-                if safe == bundleID { _ = await request("dlicon cancel \(bundleID)") }
+        // Settled here because it decides whether raising one is safe: see below.
+        let minorVersion = Int((guestVersion ?? "0.0").split(separator: ".").dropFirst().first ?? "0") ?? 0
+        let threeOne = major == 3 && minorVersion >= 1
+            && UserDefaults.standard.bool(forKey: "installdOnThree")
+        let tryingInstalld = (threeOne || major >= 4) && major < 6 && ops.contains("spawn") && !installdRefuses
+
+        /// Puts the icon up, and is awaited rather than fired off: the add and the cancel are two independent agent
+        /// requests, and a fast failure below could otherwise run the cancel before the add had landed, leaving an
+        /// icon on the Home screen with nothing coming to replace it.
+        func raisePlaceholder() async {
+            guard !raised, ops.contains("dlicon") else { return }
+            let add = await request("dlicon add \(placeholder)" + (safe == bundleID ? " \(bundleID)" : ""))
+            raised = add?.status == 0
+            if !raised {
+                log("Home screen: this device would not take an install icon, so nothing marks the install")
             }
-        } else if ops.contains("dlicon"), let reply = await request("dlicon add \(placeholder)" + (safe == bundleID ? " \(bundleID)" : "")) {
-            raised = reply.status == 0
+        }
+
+        if ops.contains("dlicon") {
+            // Installs before update 52 tagged the placeholder with the bundle ID itself; one of those left standing
+            // shadows the app's real icon (a white box, sometimes with a stuck badge), so it goes first.
+            _ = await request("dlicon cancel \(placeholder)")
+            if safe == bundleID { _ = await request("dlicon cancel \(bundleID)") }
+        }
+        if tryingInstalld || major <= 3 {
+            // Raised wherever something will finish the install properly. On iOS 4 and 5 an app written in by hand
+            // used to keep the placeholder's blank white icon for good -- Doodle Jump on 4, Subway Surfers and
+            // Netflix on 5 -- because nothing told SpringBoard the download had finished. installd does tell it, so
+            // on the route it takes the icon is safe; the hand-written fallback below takes it down itself.
+            await raisePlaceholder()
         }
         defer {
             if raised { Task { @MainActor in _ = await self.request("dlicon cancel \(placeholder)") } }
@@ -165,10 +187,7 @@ extension GuestAgent {
         // And, behind a setting, iOS 3.1 and later: the Mac app's catalog bakes AppSync into the iPod touch 2G from
         // 2.1.1 and into the iPhone 3G, 3GS and iPad from 3.x -- not only "iOS 4-capable recipes", as this used to
         // say -- and lt-install's binding format is the one dyld reads from 3.1. Below 3.1 lt-install cannot load.
-        let minorVersion = Int((guestVersion ?? "0.0").split(separator: ".").dropFirst().first ?? "0") ?? 0
-        let threeOne = major == 3 && minorVersion >= 1
-            && UserDefaults.standard.bool(forKey: "installdOnThree")
-        if (threeOne || major >= 4), major < 6, ops.contains("spawn"), !installdRefuses {
+        if tryingInstalld {
             if let installed = try await installThroughInstalld(
                 ipa: ipa, bundleID: bundleID, display: display, progress: progress)
             {
@@ -193,6 +212,13 @@ extension GuestAgent {
                 }
             }
             progress(0.06, "Copying \(display) in by hand\u{2026}")
+            // Nothing will tell SpringBoard the download finished now, and an icon left standing here is the bug
+            // that took Doodle Jump's and Netflix's icons for good. Down it comes.
+            if raised, major >= 4 {
+                _ = await request("dlicon cancel \(placeholder)")
+                raised = false
+                log("Home screen: took the install icon back down \u{2014} this one is being copied in by hand")
+            }
         }
 
         // 2. Where it goes, and who owns it.

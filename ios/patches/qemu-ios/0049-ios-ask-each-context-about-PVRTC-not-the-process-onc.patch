@@ -1,0 +1,129 @@
+From 61a1338ef9388728741748159422b01f19800f1c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 02:13:17 -0700
+Subject: [PATCH] ios: ask each context about PVRTC, not the process once
+
+0036 refused native PVRTC on ANGLE by renderer name, because Wipeout,
+Wipeout 2 and Bejeweled drew their artwork black with no GL error to
+catch. Both halves of that were too broad.
+
+Purplish drives the same contrib/gles-public front end through the same
+ANGLE on Metal, keeps PVRTC compressed, and renders Wipeout 2 correctly.
+Its log names the context it asked:
+
+    [gles-pvrtc] ES3 host context has GL_IMG_texture_compression_pvrtc:
+    PVRTC stays compressed
+
+ANGLE makes two contexts here: an ES 1.1 one for ES 1.1 guests, emulated
+over its own core, and an ES 3.0 one for ES 2.0 guests. 0036's own guess
+was that compressed formats do not survive the ES 1.1 trip, and that now
+looks right while ES 3.0 takes them.
+
+The decision was also cached in one static for the whole process, so
+whichever context asked first answered for every context after it --
+a bug on its own, independent of the renderer check. It is asked per
+context now, keyed on GL_VERSION, and only ANGLE's emulated ES 1.1 is
+still refused.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ hw/arm/gles-host.c | 78 +++++++++++++++++++++++++++++-----------------
+ 1 file changed, 49 insertions(+), 29 deletions(-)
+
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 4611f5d..c9222f6 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -3108,42 +3108,62 @@ static bool gles_is_paletted(uint32_t f)
+  */
+ static bool gles_pvrtc_native(void)
+ {
+-    static int on = -1;
++    static int want = -1;
++    /* The last context's answer, kept against its GL_VERSION: see below for why this is not decided once. */
++    static char decided_for[96];
++    static int on;
++    const char *version, *renderer, *ext;
+ 
+-    if (on < 0) {
+-        const char *want = getenv("IT_GLES_PVRTC_NATIVE");
+-        const char *ext;
++    if (want < 0) {
++        const char *w = getenv("IT_GLES_PVRTC_NATIVE");
++        want = w && atoi(w) ? 1 : 0;
++    }
++    if (!want) {
++        return false;
++    }
+ 
+-        if (!want || !atoi(want)) {
+-            on = 0;
+-            return false;
+-        }
+-        /* A context is current by the time any upload runs, so the string is here to be read. */
+-        const char *renderer = (const char *)glGetString(GL_RENDERER);
++    /*
++     * Asked per context, not once for the process.
++     *
++     * 0036 refused this on ANGLE by name, because Wipeout, Wipeout 2 and Bejeweled drew their whole artwork black
++     * while text and uncompressed textures were perfect, with no GL error to catch. Both halves of that were too
++     * broad. Purplish (olliemunday), which drives the same contrib/gles-public front end through the same ANGLE on
++     * Metal, keeps PVRTC compressed and renders Wipeout 2 correctly -- and its log says which context it asked:
++     *
++     *     [gles-pvrtc] ES3 host context has GL_IMG_texture_compression_pvrtc: PVRTC stays compressed
++     *
++     * ANGLE makes two kinds of context here: an ES 1.1 one for ES 1.1 guests, emulated over its own core, and an
++     * ES 3.0 one for ES 2.0 guests. 0036's own guess was that compressed formats do not survive the ES 1.1 trip,
++     * and that now looks right -- while the ES 3.0 context takes them. Deciding once meant whichever context ran
++     * first answered for every context afterwards, which is its own bug even without the renderer check.
++     *
++     * So: the extension must be advertised, and ANGLE's ES 1.1 emulation is the one case still refused. Everything
++     * else, including ANGLE's ES 3.0 and the iPhone's own OpenGL ES, is free to take them.
++     */
++    version = (const char *)glGetString(GL_VERSION);
++    if (!version) {
++        return false;
++    }
++    if (strncmp(decided_for, version, sizeof(decided_for) - 1) != 0) {
++        bool angle_es1;
++
++        renderer = (const char *)glGetString(GL_RENDERER);
+         ext = (const char *)glGetString(GL_EXTENSIONS);
+         on = ext && strstr(ext, "texture_compression_pvrtc") ? 1 : 0;
+-        /*
+-         * ANGLE is the exception, and it has to be named rather than detected: it advertises PVRTC, accepts every
+-         * upload without raising a single error, and then samples black. Update 87's run had Wipeout, Wipeout 2
+-         * and Bejeweled draw their whole artwork black while their text and uncompressed textures were perfect,
+-         * with no GL error anywhere in the log -- there is nothing to catch at upload time, so the only honest
+-         * check is which renderer this is. Its ES 1.1 is emulated over its own core and compressed formats do not
+-         * survive that trip.
+-         *
+-         * The iPhone's own OpenGL ES (gl-renderer=es3) is the driver these formats are native to, so it is left
+-         * free to try.
+-         */
+-        if (on && renderer && strstr(renderer, "ANGLE")) {
++        /* "OpenGL ES-CM 1.1 ..." is the ES 1.1 context; "OpenGL ES 3.0 ..." is the other one. */
++        angle_es1 = renderer && strstr(renderer, "ANGLE") && strstr(version, "ES-CM");
++        if (on && angle_es1) {
+             on = 0;
+-            fprintf(stderr, "[gles] PVRTC textures stay compressed: NO -- this renderer says it takes them and "
+-                    "then draws them black, so they are decoded as before. The iPhone's own OpenGL ES "
+-                    "(Settings > Graphics) is the one to try this on.\n");
++            fprintf(stderr, "[gles-pvrtc] %s context, emulated ES 1.1: advertises PVRTC and draws it black, so "
++                    "these are decoded\n", version);
+         } else {
+-            fprintf(stderr, "[gles] PVRTC textures stay compressed: %s\n",
+-                    on ? "yes (the host GL takes them)"
+-                       : "NO -- this host GL does not advertise PVRTC, so they are decoded as before");
++            fprintf(stderr, "[gles-pvrtc] %s context %s GL_IMG_texture_compression_pvrtc: PVRTC %s\n", version,
++                    on ? "has" : "has no", on ? "stays compressed" : "is decoded");
++        }
++        if (ext) {
++            fprintf(stderr, "[gles] host extensions: %s\n", ext);
+         }
+-        if (ext) fprintf(stderr, "[gles] host extensions: %s\n", ext);
++        snprintf(decided_for, sizeof(decided_for), "%s", version);
+     }
+     return on == 1;
+ }

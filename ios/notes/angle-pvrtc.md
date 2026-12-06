@@ -1,4 +1,12 @@
-# Native PVRTC on ANGLE: what has been ruled out
+# Native PVRTC on ANGLE: solved (10.4.1)
+
+**Answer: ANGLE's ES 3.0 context takes PVRTC; its emulated ES 1.1 context does not.** Found by watching Purplish
+-- same front end, same ANGLE on Metal -- render Wipeout 2 correctly with `[gles-pvrtc] ES3 host context has
+GL_IMG_texture_compression_pvrtc: PVRTC stays compressed`. Our own check was also cached in one static for the
+whole process, so the first context to ask answered for all of them. Both fixed in patch 0049. The rest of this
+note is the investigation that got there, kept because the ruled-out list is still worth not repeating.
+
+# What had been ruled out
 
 Patch 0035 hands PVRTC to the host GL still compressed, which is 8x less texture memory and no decode. 0036 refuses
 it on ANGLE, the default renderer, because Wipeout, Wipeout 2 and Bejeweled drew their whole artwork black while

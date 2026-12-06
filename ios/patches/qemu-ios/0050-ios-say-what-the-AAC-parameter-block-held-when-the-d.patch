@@ -1,0 +1,56 @@
+From 8f70ad767c6fa13c515e139825e658bc94ec78da Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 08:54:57 -0700
+Subject: [PATCH] ios: say what the AAC parameter block held when the decoder
+ refuses it
+
+Update 98 finally put a line number on iPhone OS 2.2.1's silence:
+"AMC: DMA decode failed -- no reason recorded (ipod_touch_amc.c:477)",
+which is the check on the shape of the AAC parameter block. The shapes
+it tests for were read off later releases, and 2.x may simply write the
+block another way, so this reports what the guest actually wrote --
+the program, the form expected and found, the rate index, and all
+twelve bytes -- rather than only that it was refused.
+
+No behaviour change: the same decodes succeed and the same ones fail.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ hw/arm/ipod_touch_amc.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/hw/arm/ipod_touch_amc.c b/hw/arm/ipod_touch_amc.c
+index 13e09a1..4eed2ea 100644
+--- a/hw/arm/ipod_touch_amc.c
++++ b/hw/arm/ipod_touch_amc.c
+@@ -380,6 +380,8 @@ static void amc_decode_fail(IPodTouchAMCState *s)
+  * sitting with no music coming out -- every one of them silently identical.
+  */
+ static const char *amc_dma_why = "";
++/* Room for a reason that has to carry numbers with it. */
++static char amc_dma_detail[160];
+ /*
+  * And where. The reason string covers the DMA walk, but everything past it --
+  * the config block, the codec setup, the packet -- has a dozen ways out and
+@@ -474,6 +476,20 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+             /* Each of 7E18's AAC programs takes one form of the block. */
+             if (index < 0 || (program == AMC_AAC && lduw_le_p(config) != 7) ||
+                 (program == AMC_HEAAC && lduw_le_p(config) != 0x1f)) {
++                /*
++                 * This is where iPhone OS 2.2.1 stops, every time, on a plain AAC file that plays on 3.x and later
++                 * (update 98's log: "no reason recorded (ipod_touch_amc.c:477)"). The shapes checked here were read
++                 * off later releases, and 2.x may simply write the block another way -- so say what it did write
++                 * rather than only that it was refused. The whole block is twelve bytes; the first halfword is the
++                 * form, and for form 7 the last one is an index into amc_rates.
++                 */
++                snprintf(amc_dma_detail, sizeof(amc_dma_detail),
++                         "the AAC parameter block is not a shape this decoder knows: program %d wanted form %u, got "
++                         "%u; rate index %d; block %02x%02x %02x%02x %02x%02x %02x%02x %02x%02x %02x%02x",
++                         (int)program, program == AMC_HEAAC ? 0x1fu : 7u, (unsigned)lduw_le_p(config), index,
++                         config[0], config[1], config[2], config[3], config[4], config[5],
++                         config[6], config[7], config[8], config[9], config[10], config[11]);
++                amc_dma_why = amc_dma_detail;
+                 AMC_GIVE_UP();
+             }
+             /* The HE-AAC program's rate is the core's; SBR doubles it. The

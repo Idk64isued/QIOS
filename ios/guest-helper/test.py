@@ -259,6 +259,7 @@ install_blob = load("GuestInstallBinary.swift")
 notify_blob = load("GuestNotifyBinary.swift")
 
 LC_SEGMENT_, LC_UNIXTHREAD_, LC_DYLD_INFO_ONLY_, LC_LOAD_DYLINKER_, LC_LOAD_DYLIB_ = 1, 5, 0x80000022, 0xE, 0xC
+LC_SYMTAB_, LC_DYSYMTAB_ = 0x2, 0xB
 
 
 def load_commands(blob):
@@ -285,33 +286,45 @@ def uleb_at(data, i):
 
 
 def binds(blob, segments):
-    """What dyld binds: (address, library ordinal, symbol), read from the opcodes as dyld reads them."""
+    """What dyld binds: (address, library ordinal, symbol), read the classic way dyld reads it on these devices --
+    the indirect symbol table over an S_NON_LAZY_SYMBOL_POINTERS section, through the symbol and string tables.
+
+    This used to walk LC_DYLD_INFO_ONLY's compressed opcodes. 2.2.1 refused that format outright (`dyld: unknown
+    required load command 0x80000022`), so the helpers are classic-linked now and this reads what they carry."""
     _, cmds = load_commands(blob)
-    info = next(c for k, c in cmds if k == LC_DYLD_INFO_ONLY_)
-    bind_off, bind_size = struct.unpack_from("<II", info, 16)
-    ops, i, out = blob[bind_off:bind_off + bind_size], 0, []
-    ordinal = symbol = None
-    address = None
-    while i < len(ops):
-        op, imm = ops[i] & 0xF0, ops[i] & 0x0F
-        i += 1
-        if op == 0x00:
-            break
-        elif op == 0x10:
-            ordinal = imm
-        elif op == 0x40:
-            end = ops.index(0, i)
-            symbol, i = ops[i:end].decode(), end + 1
-        elif op == 0x50:
-            assert imm == 1, "only pointer binds"
-        elif op == 0x70:
-            offset, i = uleb_at(ops, i)
-            address = segments[imm][0] + offset
-        elif op == 0x90:
-            out.append((address, ordinal, symbol))
-            address += 4
-        else:
-            raise AssertionError(f"bind opcode {op:#x} unexpected")
+    symtab = next(c for k, c in cmds if k == LC_SYMTAB_)
+    dysymtab = next(c for k, c in cmds if k == LC_DYSYMTAB_)
+    symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", symtab, 8)
+    fields = struct.unpack_from("<18I", dysymtab, 8)
+    iundef, nundef, indirectoff, nindirect = fields[4], fields[5], fields[12], fields[13]
+    assert (iundef, nundef) == (0, nsyms), "every symbol here is an undefined external"
+
+    def name_of(index):
+        strx, ntype, nsect, ndesc, nvalue = struct.unpack_from("<IBBhI", blob, symoff + 12 * index)
+        assert ntype == 0x01 and nsect == 0 and nvalue == 0, f"symbol {index} is not an undefined external"
+        end = blob.index(b"\0", stroff + strx)
+        return blob[stroff + strx:end].decode(), ndesc >> 8
+
+    # The one section dyld fills: its reserved1 is where its slots start in the indirect table.
+    slots = None
+    for kind, c in cmds:
+        if kind != LC_SEGMENT_:
+            continue
+        count = struct.unpack_from("<I", c, 48)[0]
+        for k in range(count):
+            sect = 56 + k * 68
+            addr, size, _, _, _, _, flags, reserved1, _ = struct.unpack_from("<9I", c, sect + 32)
+            if flags & 0xFF == 0x6:                                   # S_NON_LAZY_SYMBOL_POINTERS
+                assert slots is None, "one pointer section is enough"
+                slots = (addr, size // 4, reserved1)
+    assert slots, "no S_NON_LAZY_SYMBOL_POINTERS section: nothing would be bound"
+    address, count, first = slots
+    assert first + count <= nindirect, "the indirect table does not cover these slots"
+    out = []
+    for k in range(count):
+        index = struct.unpack_from("<I", blob, indirectoff + 4 * (first + k))[0]
+        symbol, ordinal = name_of(index)
+        out.append((address + 4 * k, ordinal, symbol))
     return out
 
 

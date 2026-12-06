@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 10:25:00 -0700
+Subject: [PATCH] ios: say the offscreen reading when it changes, not every
+ unbind
+
+The Minecraft PE report is 13157 lines and 6182 of them are this one
+diagnostic -- 47% of a 1.2 MB log -- and 3788 of those are character
+for character identical:
+
+  [gles] offscreen fb 3 after 7 draws -> mean rgba 85,76,62,152  attach=type0x1702 obj119 0x0 viewport=(0,0 512x256)
+
+A frame's worth of a render pass is a frame's worth of the same
+sentence. This is the shape of bug the frame-buffer line had in update
+80, where it reached eight million copies and a 458 MB log that could
+not be sent at all.
+
+The reading is now said when it changes, kept per framebuffer so an
+app alternating two targets still shows both, and when it moves on the
+line says how many unbinds the old reading held for -- so "this was
+still the same after 600 frames" is in the log as a fact rather than
+as 600 copies of it. Replayed over the real log: 6182 lines become
+1194, with nothing lost.
+
+The readback itself is untouched and still stalls the GPU every time.
+It is the measurement; without it there is nothing to compare, and
+capture is a diagnostic mode. This quiets the log, not the cost.
+
+---
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 4d8d64a..6a3c0c0 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -9981,14 +9981,42 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+              * state and an app that forgets to set it for the offscreen pass
+              * inherits the screen's.
+              */
+-            fprintf(stderr, "[gles] offscreen fb %u after %u draws -> mean rgba "
+-                    "%llu,%llu,%llu,%llu  attach=type0x%x obj%d %dx%d "
+-                    "viewport=(%d,%d %dx%d)\n", gh.bound_framebuffer,
+-                    gh.offscreen_draws_here,
+-                    (unsigned long long)(r / cnt), (unsigned long long)(g / cnt),
+-                    (unsigned long long)(b / cnt), (unsigned long long)(al / cnt),
+-                    attach_type, attach_obj, tw, th,
+-                    vp[0], vp[1], vp[2], vp[3]);
++            /*
++             * Only when the reading changes, per framebuffer. A frame's worth of this is a frame's worth of the
++             * same sentence: the Minecraft PE report is 13157 lines and 6182 of them are this one, 3788 of those
++             * identical, which is 47% of a 1.2 MB log saying nothing new. Same shape as the frame-buffer line
++             * that reached eight million copies in update 80. Kept per framebuffer so an app alternating two
++             * targets still shows both (eight slots; names past that share the last one and only lose the
++             * quieting if two of them alternate), and the count of what was skipped is said when the reading
++             * moves on, so "this held still for 600 frames" is still in the log.
++             *
++             * The readback above is unchanged and still stalls the GPU every time: it is the measurement, and
++             * without it there is nothing to compare. This quiets the log, not the cost.
++             */
++            char said[224];
++            static char last[8][224];
++            static unsigned repeats[8];
++            unsigned slot = gh.bound_framebuffer < 8 ? gh.bound_framebuffer : 7;
++
++            snprintf(said, sizeof(said), "offscreen fb %u after %u draws -> mean rgba "
++                     "%llu,%llu,%llu,%llu  attach=type0x%x obj%d %dx%d "
++                     "viewport=(%d,%d %dx%d)", gh.bound_framebuffer,
++                     gh.offscreen_draws_here,
++                     (unsigned long long)(r / cnt), (unsigned long long)(g / cnt),
++                     (unsigned long long)(b / cnt), (unsigned long long)(al / cnt),
++                     attach_type, attach_obj, tw, th,
++                     vp[0], vp[1], vp[2], vp[3]);
++            if (strcmp(last[slot], said)) {
++                if (repeats[slot] > 1) {
++                    fprintf(stderr, "[gles] offscreen fb %u: that reading held for %u more unbinds\n",
++                            gh.bound_framebuffer, repeats[slot] - 1);
++                }
++                fprintf(stderr, "[gles] %s\n", said);
++                g_strlcpy(last[slot], said, sizeof(last[slot]));
++                repeats[slot] = 1;
++            } else {
++                repeats[slot]++;
++            }
+         }
+         gh.offscreen_draws_here = 0;
+         if (a[1] != gh.bound_framebuffer) {
+-- 
+2.43.0

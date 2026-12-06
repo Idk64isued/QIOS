@@ -43,11 +43,38 @@ do it does everywhere, and when something breaks you can tell why.
 
 **Wipeout 1 and 2 — black shapes.** Obstacles drew solid black. `glProgramUniform*EXT` (EXT_separate_shader_objects,
 slots 892-910) were being dropped; GLKit's effects set their uniforms through them, so colour and lighting stayed at
-zero. Patch 0032 forwards them. Unconfirmed on device.
+zero. Patch 0032 forwards them. **Wipeout 1 confirmed working.** Wipeout 2 runs but is too slow to play; not yet
+looked at, and worth separating from the heat below before anything is blamed on the renderer.
 
-**Minecraft PE — crash on launch.** Launched when GL memory was already full, so this may simply be the memory bug.
-Retest after 0032 before looking further. Patch 0031 (a framebuffer whose colour is the drawable's renderbuffer stays
-the drawable) was aimed at its earlier black-after-rotation bug.
+**Wipeout feeling slower the longer it runs — answered: heat, not a leak.** The iPhone 4 run flips to thermal
+*serious* at 40 s and stays there; the CPU figure stays pinned near 108% of a core while the frame rate collapses,
+which is a throttled clock and not slower code. The footprint climb that looked like the cause is the guest's 512 MB
+of RAM being touched page by page plus a 256 MB code cache filling, both bounded, and the seven-minute iPod touch 2G
+run goes down as often as up. Patch 0051 and the thermal lines put all of this in the log. Nothing open here beyond
+reducing the heat itself.
+
+**Minecraft PE — runs with graphics capture on, and that is the lead.** Ninety seconds at 35-45 fps with capture on;
+crashes on launch with it off, same build and settings. What capture does at a hidden target's unbind is read it back,
+and a readback finishes the pass -- so the diagnostic is supplying a synchronisation the bridge does not. ES only
+orders a render-to-texture against a later sample within one context, and this session ran two. Patch 0053 adds
+Settings ▸ Graphics ▸ Finish hidden passes to test exactly that without the readback's cost. **If "Wait" makes it
+run, the fix is a flush when a shared object changes hands, not on every unbind.** If it does not, the theory is
+wrong and the readback is doing something else. GL memory was already ruled out at 65 MiB of a 512 MB cap.
+
+**NFL Pro 2013 — drew nothing; fixed, unconfirmed.** All three of its framebuffers were claimed as "the screen"
+because it attaches a colour renderbuffer before sizing it, and nothing could withdraw the claim. Patch 0052
+withdraws it when the renderbuffer gets storage. Needs a run to confirm.
+
+**Kitten Cat Simulator — needs a longer look.** Ten seconds in the 10.4.3 run, no framebuffer wrongly claimed, two
+intervals of "NO DRAWS" and a black drawable. Too short to conclude anything.
+
+**Wipeout 2 — CPU-bound, not degrading.** Flat 2-7 fps over 222 seconds with the CPU pinned at ~105% of one core, and
+Minecraft hit 44 fps in the same session at the same thermal state. So this is not heat and not a leak. Whatever makes
+Wipeout 1 feel worse the longer it runs is a separate question and has not been measured.
+
+**Games that used to work and reportedly stopped.** Patch 0052 is one candidate answer: the framebuffer claim it
+fixes depends on an app's call order, so it hits some games and not others. Still worth a log to see whether the
+games in question are the ones that attach before sizing.
 
 **FIFA 14 — crashes before it creates a GL context.** Not a graphics bug. Update 80 added install-time diagnostics
 (binary slices, MinimumOSVersion, UIRequiredDeviceCapabilities) that have not been read yet. Deferred: likely a
@@ -170,3 +197,51 @@ On authorship: the emulator itself is not AI-written — see the note in [README
 
 The emulator side is C and is the hard part. The app side is Swift (`ios/App/Sources`) and is where most of what a
 user actually touches lives — it is the approachable end if you are learning.
+
+## Other people's emulators, watched and not used
+
+No work planned on any of these. They are here so that if one becomes something we could build on, or answers a
+question we are stuck on, we know where it got to.
+
+- **olliemunday/Purplish** -- the only other old-iPhone emulator running on an iPhone. A *high-level* emulator, not
+  a machine one: dynarmic (the Azahar fork) for the CPU, a large userspace reimplementation, and qemu-ios only for
+  the GL bridge. Released around 30 November with iPhone 4 (n90ap) on iOS 6, and **confirmed on 6 December running
+  iOS 6 on the iPhone 5 (n42ap, A6), reported as snappy**.
+  The speed is not like-for-like with ours -- a high-level emulator skips the hardware we model, so part of it is
+  work it never does -- but it is the first live evidence on the question we parked: a dynamic recompiler, on a
+  *harder* CPU than the A4 we are slow on, running well. If we ever weigh dynarmic against QEMU's TCG, start here.
+  **Worth knowing for our own open question:** its own log (6 December, 0.2.0, n41ap) shows it running on **ANGLE**
+  -- `[gles-angle] context api=2 renderer=Apple A18 Pro GPU version=OpenGL ES 3.0 Metal - 105` -- through the same
+  qemu-ios guest shim we use (`contrib/gles-public`, 508 gl exports), and still decoding PVRTC on the CPU with the
+  PowerVR Native SDK. So the one other project on ANGLE did not crack native PVRTC either; it decodes, like
+  upstream. That is the context for `ios/notes/angle-pvrtc.md`.
+  Its presentation is `present by IOSurface`, with `CoreAnimation composites through the host`: each CA layer is a
+  host IOSurface (640x1136 for the screen, smaller ones per layer) rather than one emulated framebuffer. That is
+  an HLE-only route -- we model the display controller, so we get one framebuffer -- and not portable to us
+  without becoming a high-level emulator.
+  **Its charger works, and the log says what iOS actually watches.** `[host] battery: level 0.60 state 2` ->
+  `[iokit] host battery 60%, external power, charging`, and the services iOS 6 subscribes to are
+  `add_interest_notification(AppleD1972PMUPowerSource, IOGeneralInterest)` and
+  `add_notification(IOServiceFirstMatch, IOProviderClass=IOPMPowerSource)`. So on the iPhone 5, **iOS 6 watches a
+  PMU power source**, the same shape as the `AppleD1759PMUPowerSource` seen on the older boards -- which
+  complicates this project's working rule that "older iOS asks the PMU, newer iOS believes the USB controller".
+  It may be that every version watches the PMU, and what differs is whether a board's PMU model raises the
+  interest notification. Note the limit of the evidence: Purplish models no PMU at all, it answers the IOKit query
+  directly, so this says what iOS asks for, not what the hardware has to do. If 10.3's charger fix still shows
+  nothing on 4.3.5, this is the thread: make the change raise a PMU interest notification, not only set a grant.
+  **And the first concrete cost of the dynarmic route, from its own log.** Angry Birds Free on iOS 6 takes the
+  whole app down about 100 ms after launch, before it ever makes a GL context:
+  `assertion failed: false / Message: Should raise coproc exception here / libc++abi: terminating`. That is
+  dynarmic meeting an ARM coprocessor instruction its recompiler does not implement, and aborting the host process
+  rather than faulting into the guest. The same game runs here, because QEMU's TCG implements the coprocessor
+  space -- which is the completeness this project's architecture is paying for, demonstrated rather than argued.
+  Weigh that against the speed when the dynarmic question comes back up: a recompiler is only as good as its
+  instruction coverage, and the failure mode is the app dying, not the device misbehaving.
+  Also worth copying cheaply: it sizes its JIT cache from the host's RAM (`JIT cache 384 MB (Automatic; RAM
+  7.5 GB)`), where our translation cache is a fixed default with a manual picker.
+  A6 matters to us directly: our catalog already lists n42 (iPhone 5, 10.3.4) and FirmwareKit already carries A6
+  pieces (`A6GuestAssets.swift`, `A6RestoreStream.swift`), so the board is not starting from nothing.
+- **kazin1898/iPhonEmu** -- a qemu-ios fork adding the iPhone 4S (n94ap, A5/S5L8940X) in about 90 commits and 5,250
+  lines of new device code; boots iOS 6.1.3 to the Home screen. The closest thing to a board we could adopt
+  directly, because it is the same emulator we use.
+- **daniel5151/clicky** -- click-wheel iPods. A different machine entirely and needs no JIT.

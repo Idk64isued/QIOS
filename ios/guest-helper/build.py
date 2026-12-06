@@ -60,6 +60,8 @@ CPU_TYPE_ARM, CPU_SUBTYPE_ARM_V6 = 12, 6
 MH_MAGIC, MH_EXECUTE, MH_NOUNDEFS, MH_DYLDLINK, MH_TWOLEVEL = 0xFEEDFACE, 2, 1, 4, 0x80
 LC_SEGMENT, LC_UNIXTHREAD, ARM_THREAD_STATE, ARM_THREAD_STATE_COUNT = 0x1, 0x5, 1, 17
 LC_SYMTAB, LC_DYSYMTAB, LC_LOAD_DYLIB, LC_LOAD_DYLINKER, LC_DYLD_INFO_ONLY = 0x2, 0xB, 0xC, 0xE, 0x80000022
+S_NON_LAZY_SYMBOL_POINTERS = 0x6
+N_UNDF, N_EXT = 0x0, 0x1
 LC_CODE_SIGNATURE = 0x1D
 BASE = 0x1000
 PAGE = 0x1000
@@ -174,6 +176,25 @@ def uleb(n):
             return bytes(out)
 
 
+def classic_bind(symbols):
+    """The symbol table, string table and indirect symbol table that classic (pre-3.1) binding needs.
+
+    Every dyld from iPhone OS 1 onwards reads this; LC_DYLD_INFO_ONLY's compressed opcodes arrived with 3.1, which is
+    why the helper that used them died on 2.2.1 with `dyld: unknown required load command 0x80000022`. There is no
+    reason to emit both: classic works everywhere these devices run, so it is the only format here.
+
+    One undefined external symbol each, bound from library 1 (libSystem), and one indirect entry each over the
+    __nl_symbol_ptr slots, in the same order, so slot i takes symbol i."""
+    strtab = bytearray(b"\0")                                        # index 0 is the empty name, by convention
+    symtab = bytearray()
+    for i, name in enumerate(symbols):
+        strtab += name.encode() + b"\0"
+        # n_strx, n_type (undefined, external), n_sect (none), n_desc (library 1 << 8), n_value
+        symtab += struct.pack("<IBBhI", len(strtab) - len(name) - 1, N_UNDF | N_EXT, 0, 1 << 8, 0)
+    indirect = b"".join(struct.pack("<I", i) for i in range(len(symbols)))
+    return bytes(indirect), bytes(symtab), bytes(strtab)
+
+
 def bind_opcodes(symbols, segment_index):
     """dyld's compressed binding for `symbols`, one pointer each from offset 0 of segment `segment_index`, all from
     the first library (libSystem). DO_BIND advances by a pointer, so consecutive symbols land in consecutive slots."""
@@ -239,17 +260,21 @@ def macho_dyld(code, symbols, entitlements=None, identifier=None):
         __PAGEZERO 0x0      __TEXT 0x1000 (header, load commands, code)
         __DATA 0x2000 (one pointer per symbol, then scratch the code uses)   __LINKEDIT 0x3000 (bind opcodes)
 
-    LC_LOAD_DYLINKER makes the kernel start dyld, which binds `symbols` from libSystem into __DATA (LC_DYLD_INFO_ONLY
-    binding, which dyld has read since 3.1: the stock MBXGLEngine uses it), then jumps to the LC_UNIXTHREAD pc with sp
-    at argc, as for a static program. LC_SYMTAB and LC_DYSYMTAB are there and empty because dyld refuses an image
-    without them. Signed ad-hoc like the static helpers (main passes an empty entitlements list where there are none).
+    LC_LOAD_DYLINKER makes the kernel start dyld, which binds `symbols` from libSystem into the __nl_symbol_ptr slots
+    in __DATA, then jumps to the LC_UNIXTHREAD pc with sp at argc, as for a static program. Signed ad-hoc like the
+    static helpers (main passes an empty entitlements list where there are none).
 
-    Not for iPhone OS 2 or 3.0 as it stands: LC_DYLD_INFO_ONLY is the 3.1 format, and upstream's own fit check says
-    2.x/3.0 dyld "needs classic relocations" (FirmwareKit SystemEdits/Activation.swift, earlyARMProblem). A dyld that
-    does not know a required load command refuses the image."""
-    linkedit = bind_opcodes(symbols, 2)
-    strtab_off = len(linkedit)
-    linkedit += b"\0" * 4                                            # the string table: "" (and padding)
+    Classic binding, not LC_DYLD_INFO_ONLY: a real symbol table of undefined externals, an indirect symbol table over
+    the pointer slots, and a section typed S_NON_LAZY_SYMBOL_POINTERS. The compressed opcodes arrived with iPhone OS
+    3.1, and 2.2.1 said so out loud -- `dyld: unknown required load command 0x80000022` -- while upstream's own fit
+    check had already written down that 2.x/3.0 dyld "needs classic relocations" (FirmwareKit's Activation.swift,
+    earlyARMProblem). Classic is read by every dyld these devices ship, 1.x to 6, so it is the only format emitted."""
+    indirect, symtab, strtab = classic_bind(symbols)
+    indirect_off = 0
+    symtab_off = len(indirect)
+    strtab_off = symtab_off + len(symtab)
+    linkedit = indirect + symtab + strtab
+    linkedit += b"\0" * (-len(linkedit) % 4)
     if entitlements is not None:
         linkedit += b"\0" * (-len(linkedit) % 16)                     # a signature after it starts 16-aligned
     text_vm, data_vm, link_vm = BASE, DYLD_DATA, DYLD_DATA + PAGE
@@ -265,24 +290,29 @@ def macho_dyld(code, symbols, entitlements=None, identifier=None):
         cmds += seg("__TEXT", text_vm, PAGE, 0, PAGE, 5, section, 1)
         # One ordinary section over the slots: dyld binds by segment and offset either way, but a segment with no
         # sections is one tools (and some loaders) skip when they number segments for binding.
-        data_section = struct.pack("<16s16sIIIIIIIII", b"__data", b"__DATA", data_vm, 64, data_off, 2, 0, 0, 0, 0, 0)
+        # The slots themselves, typed so dyld knows to fill them, with reserved1 the first indirect entry (0).
+        data_section = struct.pack("<16s16sIIIIIIIII", b"__nl_symbol_ptr", b"__DATA", data_vm, 4 * len(symbols),
+                                   data_off, 2, 0, 0, S_NON_LAZY_SYMBOL_POINTERS, 0, 0)
         cmds += seg("__DATA", data_vm, PAGE, data_off, PAGE, 3, data_section, 1)
         cmds += seg("__LINKEDIT", link_vm, PAGE, link_off, len(linkedit) + sig_len, 1)
-        cmds += struct.pack("<12I", LC_DYLD_INFO_ONLY, 48, 0, 0, link_off, strtab_off, 0, 0, 0, 0, 0, 0)
-        cmds += struct.pack("<6I", LC_SYMTAB, 24, link_off + strtab_off, 0, link_off + strtab_off, 4)
-        cmds += struct.pack("<II18I", LC_DYSYMTAB, 80, *([0] * 18))
+        cmds += struct.pack("<6I", LC_SYMTAB, 24, link_off + symtab_off, len(symbols), link_off + strtab_off,
+                            len(strtab))
+        # ilocal 0/0, iextdef 0/0, iundef 0..n, no toc/modtab/extrefs, the indirect table, no relocs
+        cmds += struct.pack("<II18I", LC_DYSYMTAB, 80, 0, 0, 0, 0, 0, len(symbols), 0, 0, 0, 0, 0, 0,
+                            link_off + indirect_off, len(symbols), 0, 0, 0, 0)
         cmds += lc_str(LC_LOAD_DYLINKER, struct.pack("<I", 12), "/usr/lib/dyld")
         # name at 24, timestamp 2, current 1.0.0, compatibility 1.0.0 (every libSystem since 1.0 is >= that)
         cmds += lc_str(LC_LOAD_DYLIB, struct.pack("<IIII", 24, 2, 0x10000, 0x10000), "/usr/lib/libSystem.B.dylib")
         regs = [0] * 13 + [0, 0, entry, 0x10]
         cmds += struct.pack("<IIII", LC_UNIXTHREAD, 16 + 4 * ARM_THREAD_STATE_COUNT, ARM_THREAD_STATE,
                             ARM_THREAD_STATE_COUNT) + struct.pack("<17I", *regs)
-        ncmds = 10
+        ncmds = 9
         if sig_len:
             cmds += struct.pack("<IIII", LC_CODE_SIGNATURE, 16, sig_off, sig_len)
             ncmds += 1
+        # Not MH_NOUNDEFS: the whole point is that these symbols are undefined until dyld binds them.
         header = struct.pack("<IiiIIII", MH_MAGIC, CPU_TYPE_ARM, CPU_SUBTYPE_ARM_V6, MH_EXECUTE, ncmds, len(cmds),
-                             MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL)
+                             MH_DYLDLINK | MH_TWOLEVEL)
         return header, cmds, entry
 
     header, cmds, _ = build(0)

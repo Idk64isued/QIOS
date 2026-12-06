@@ -150,6 +150,36 @@ final class QemuRuntime: @unchecked Sendable {
     lazy var resume = optionalSym("qemu_ios_ui_resume", (@convention(c) () -> Void).self)
     lazy var reset = optionalSym("qemu_ios_ui_reset", (@convention(c) () -> Void).self)
     lazy var shutdown = optionalSym("qemu_ios_ui_shutdown", (@convention(c) () -> Int32).self)
+
+    // Where the process's memory went (qemu-ios patch 0051). Both are read from the sampler's thread, so they are
+    // plain methods rather than `lazy var`s: Swift's lazy initialisation is not safe to race.
+
+    /// How much the GL bridge is holding, in MB: every texture level, renderbuffer and drawable, plus every buffer
+    /// object, as the emulator counts them against its own cap (qemu-ios patch 0051). The system tells the app how
+    /// big the whole process is and nothing about its shape, and those two readings want opposite fixes -- a
+    /// smaller cap and more eviction, or a cap that is already beside the point.
+    ///
+    /// nil on an emulator built before that patch, so an older library beside a newer app leaves the figure out of
+    /// the log instead of reporting a wrong one.
+    func glMemoryMB() -> Int? {
+        typealias Fn = @convention(c) (UnsafeMutablePointer<UInt64>?, UnsafeMutablePointer<UInt64>?) -> Void
+        guard let f = optionalSym("qemu_ios_gl_memory", Fn.self) else { return nil }
+        var objects: UInt64 = 0, buffers: UInt64 = 0
+        f(&objects, &buffers)
+        return Int((objects + buffers) >> 20)
+    }
+
+    /// The emulated device's RAM in MB -- 512 on an iPhone 4, 128 on an iPod touch 2G (qemu-ios patch 0051).
+    /// 0 until the machine is up, nil on an emulator built before that patch.
+    ///
+    /// The app is charged for a guest page only once the guest touches it, so its footprint climbs through most of
+    /// a boot and then levels off at this figure. Named in the log, that climb reads as what it is; unnamed, it
+    /// reads as a leak, which is how a week went on one.
+    func guestRAMMB() -> Int? {
+        guard let f = optionalSym("qemu_ios_guest_ram_bytes", (@convention(c) () -> UInt64).self) else { return nil }
+        return Int(f() >> 20)
+    }
+
     // Pasteboard: paste takes UTF-8, the guest's copy comes back malloc'd and is freed with free().
     lazy var paste = optionalSym("qemu_ios_ui_paste", (@convention(c) (UnsafePointer<CChar>) -> Void).self)
     lazy var guestPasteboard = optionalSym(

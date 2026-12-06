@@ -28,6 +28,15 @@ enum LTMLog {
     private static var started = ProcessInfo.processInfo.systemUptime
     /// The memory warning below is said once a session, not every ten seconds.
     private static var warnedMemory = false
+    /// The thermal level the last sample saw, so a change can be said out loud at the moment it happens rather
+    /// than left for someone to find by comparing two lines ten seconds apart.
+    private static var lastThermal: String?
+    /// Levels already explained. The transition is always logged; the paragraph saying what the level means is
+    /// said the first time it is reached, so a phone that flaps between two levels does not fill the log.
+    private static var explainedThermal: Set<String> = []
+    /// Whether the memory ceiling has been named yet. Said once, as soon as the machine can say how much RAM it
+    /// is emulating.
+    private static var saidBudget = false
 
     static var url: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("lighttouch.log")
@@ -49,6 +58,9 @@ enum LTMLog {
     static func start() {
         started = ProcessInfo.processInfo.systemUptime
         warnedMemory = false
+        lastThermal = nil
+        explainedThermal = []
+        saidBudget = false
         try? FileManager.default.removeItem(at: startURL)
         try? FileManager.default.removeItem(at: earlierURL)
         _ = freopen(url.path, "w", stderr)
@@ -93,9 +105,37 @@ enum LTMLog {
         }
     }
 
+    /// What a thermal level does to the emulator, said once when the phone first reaches it. The reason this is
+    /// worth a line of its own: throttling and a slowdown in our own code read identically in the numbers except
+    /// for one detail -- under throttling the CPU figure stays where it was while the frame rate falls, because the
+    /// clock behind that percentage got slower. Without this line the two are indistinguishable in a report.
+    private static func thermalMeaning(_ level: String) -> String? {
+        switch level {
+        case "fair":
+            return "the phone is warm. Nothing is held back yet."
+        case "serious":
+            return "iOS makes the processor slower from here on, so the frame rate falls while the CPU figure in "
+                 + "these lines stays where it was: the percentage is of a slower core. It comes back as the phone "
+                 + "cools. Taking it off the charger, closing other apps and letting it rest all help; a game that "
+                 + "ran well a minute ago and crawls now is usually this and not the game."
+        case "critical":
+            return "iOS makes the processor much slower and may close the app to protect the phone. Let it cool "
+                 + "down before carrying on."
+        case "nominal":
+            return "the processor runs at full speed again."
+        default:
+            return nil     // "unknown": a level this version of iOS has and this app does not know
+        }
+    }
+
     /// Writes one line every ten seconds: how much CPU the app is using (100% = one core fully busy) and how many
     /// frames per second the guest draws. A slow boot with low CPU means the emulator is waiting, not computing.
-    static func sample(while keepGoing: @escaping () -> Bool) {
+    /// `glMemory` is the share of the footprint the GL bridge holds and `guestRAM` the RAM of the device being
+    /// emulated, where the emulator can say (QemuRuntime); `codeCacheMB` is the tb-size this boot was given.
+    static func sample(while keepGoing: @escaping () -> Bool,
+                       glMemory: @escaping () -> Int? = { nil },
+                       guestRAM: @escaping () -> Int? = { nil },
+                       codeCacheMB: Int = 0) {
         Task.detached {
             var lastCPU = cpuSeconds()
             var lastWall = Date()
@@ -104,11 +144,51 @@ enum LTMLog {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 let cpu = cpuSeconds(), now = Date(), frames = PerfStats.frames
                 let wall = max(now.timeIntervalSince(lastWall), 0.001)
+                let level = thermal
                 // Memory too: iOS kills a process that grows past its limit without a word to the process, and a
-                // report that does not carry this number cannot tell that apart from any other sudden stop.
-                note(String(format: "cpu %.0f%% of one core, %.1f frames/s, %d MB, thermal %@, low power %@",
+                // report that does not carry this number cannot tell that apart from any other sudden stop. The
+                // GL share beside it, because one total cannot say whether a process that has grown too big is
+                // holding textures -- where the cap and eviction are the answer -- or has grown somewhere else,
+                // where lowering the cap only makes the guest draw worse. Left out while it reads zero, which is
+                // every line before the first app draws anything.
+                let gl = glMemory() ?? 0
+                note(String(format: "cpu %.0f%% of one core, %.1f frames/s, %d MB%@, thermal %@, low power %@",
                     (cpu - lastCPU) / wall * 100, Double(frames - lastFrames) / wall, MemoryStats.footprintMB(),
-                    thermal, ProcessInfo.processInfo.isLowPowerModeEnabled ? "ON" : "off"))
+                    gl > 0 ? " (gl \(gl) MB)" : "",
+                    level, ProcessInfo.processInfo.isLowPowerModeEnabled ? "ON" : "off"))
+                // A change of thermal level, at the moment it happens, rather than left for someone to find by
+                // comparing two lines. A phone that was already warm when the emulator started gets the same line
+                // on its first sample: starting at `serious` is exactly when the explanation is wanted most.
+                var change: String?
+                if let before = lastThermal {
+                    if before != level { change = "thermal: \(before) to \(level)" }
+                } else if level != "nominal" {
+                    change = "thermal: already \(level) when this run started"
+                }
+                if var line = change {
+                    // Said the first time the phone reaches a level, including the first time it comes back down:
+                    // a run that flaps between two levels every ten seconds reports each change but explains
+                    // neither twice. A run that starts at nominal never inserts it here, so the recovery line
+                    // still gets its sentence the first time there is something to recover from.
+                    if explainedThermal.insert(level).inserted, let why = thermalMeaning(level) {
+                        line += " -- " + why
+                    }
+                    note(line)
+                }
+                lastThermal = level
+                // The ceiling, named once, as soon as the machine can say what it is emulating. Six reports read
+                // as a memory leak for want of this: the footprint grew 674 MB in a hundred seconds, which is a
+                // 512 MB guest's pages being touched one by one and a 256 MB code cache filling, and both stop.
+                // Growth toward a number nobody has written down is indistinguishable from growth without end.
+                if !saidBudget, let ram = guestRAM(), ram > 0 {
+                    saidBudget = true
+                    let cache = codeCacheMB > 0 ? " and the code cache \(codeCacheMB) MB" : ""
+                    note("memory: the MB above is this whole app, not the guest. The guest's own RAM is \(ram) MB"
+                       + cache + ", and the app is charged for each guest page only once the guest touches it -- "
+                       + "so the figure climbs through most of a boot and then levels off near the sum of those, "
+                       + "the GL objects, and the app itself. Climbing toward that is expected and is not a leak; "
+                       + "climbing well past it, or never levelling off, is worth sending in.")
+                }
                 lastCPU = cpu; lastWall = now; lastFrames = frames
                 splitIfLarge()
                 // iOS fights a process this size for memory long before it kills it: the frame rate collapses

@@ -183,6 +183,13 @@ final class Emulator: ObservableObject {
             // while it is off, and Monopoly runs today precisely because it gets that answer and leaves skinning
             // alone, so turning this on moves that game onto new code.
             setenv("IT_GLES_MATRIX_PALETTE", UserDefaults.standard.bool(forKey: "matrixPalette") ? "1" : "0", 1)
+            // Experimental: end a hidden (offscreen) pass before the guest can use its result -- 1 a flush, 2 a full
+            // finish (patch 0053). A test, not a feature: Minecraft PE crashed on launch with graphics capture off
+            // and ran ninety seconds at 35-45 fps with it on, and what capture does at that exact point is read the
+            // whole target back, which waits for the pass to finish. This waits without the readback, so the next run
+            // says whether the waiting was what the game needed.
+            let finish = UserDefaults.standard.integer(forKey: "finishOffscreen")
+            setenv("IT_GLES_FINISH_OFFSCREEN", String(finish >= 0 && finish <= 2 ? finish : 0), 1)
             // The graphics fix: rectangle textures (what the iPod touch 2G composites with) drawn as plain 2D textures.
             setenv("IT_GLES_RECT2D", (UserDefaults.standard.object(forKey: "rect2d") as? Bool ?? true) ? "1" : "0", 1)
             try? FileManager.default.createDirectory(at: directory.appendingPathComponent("logs"), withIntermediateDirectories: true)
@@ -201,7 +208,10 @@ final class Emulator: ObservableObject {
             thread.stackSize = 16 << 20
             thread.qualityOfService = .userInteractive
             thread.start()
-            LTMLog.sample { [weak self] in self != nil }
+            LTMLog.sample(while: { [weak self] in self != nil },
+                          glMemory: { [weak qemu] in qemu?.glMemoryMB() },
+                          guestRAM: { [weak qemu] in qemu?.guestRAMMB() },
+                          codeCacheMB: qemu.isJIT ? cacheMB : 32)
             if UserDefaults.standard.object(forKey: "diag") as? Bool ?? true {
                 ThreadSampler.start { [weak self] in self != nil }
             }

@@ -58,6 +58,7 @@ struct DeviceSettingsView: View {
     @AppStorage("glCapture") private var glCapture = false
     @AppStorage("pvrtcNative") private var pvrtcNative = false
     @AppStorage("matrixPalette") private var matrixPalette = false
+    @AppStorage("finishOffscreen") private var finishOffscreen = 0
 
     /// Rows whose ⓘ has been tapped, by title.
     @State private var expanded: Set<String> = []
@@ -296,6 +297,29 @@ struct DeviceSettingsView: View {
                             Text("320").tag(320)
                             Text("512").tag(512)
                             Text("768").tag(768)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Finish hidden passes")
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                            .foregroundStyle(Theme.primaryText)
+                        note("Experimental, and a test rather than a feature. Games draw pieces of a scene into hidden "
+                           + "images first and then use them in the picture you see. Which of those two happens first "
+                           + "is only guaranteed inside one drawing session, and these games often use two \u{2014} so a "
+                           + "game can end up using a hidden image before the phone has finished drawing it.\n\n"
+                           + "Graphics capture reads every hidden image back to report what is in it, and reading it "
+                           + "back waits for it to be finished. Minecraft PE crashed on launch with capture off and "
+                           + "ran for ninety seconds at 35\u{2013}45 frames a second with it on, same build and same "
+                           + "settings otherwise. So the waiting is what the game needed, not the reading.\n\n"
+                           + "This waits without reading anything back. \u{201C}Wait\u{201D} is the faithful version of "
+                           + "what capture was doing and the one to try first; \u{201C}Nudge\u{201D} is the cheap "
+                           + "version, worth trying after, and it may not be enough. Both cost speed on every hidden "
+                           + "pass, so leave this off unless a game needs it. Takes effect on the next boot.")
+                        Picker("", selection: $finishOffscreen) {
+                            Text("Off").tag(0)
+                            Text("Nudge").tag(1)
+                            Text("Wait").tag(2)
                         }
                         .pickerStyle(.segmented)
                     }

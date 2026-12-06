@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 10:05:00 -0700
+Subject: [PATCH] ios: let a framebuffer stop being the drawable when the app
+ proves it is not
+
+NFL Pro 2013 draws a black screen for as long as it is open, and the
+graphics capture says why in one block:
+
+  DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741824, status 0x8cd6) -- this draw produces nothing
+    then: glBindFramebuffer(0) with fb 2 bound  [the drawable]
+    then: glBindFramebuffer(0) with fb 1 bound  [the drawable]
+    then: glBindFramebuffer(0) with fb 3 bound  [the drawable]
+    GL holds: color0=texture(1073741824) depth=renderbuffer(1073741824) stencil=renderbuffer(1073741824)
+  glDrawElements(ES2)(mode=0x4, count=6) -> GL error 0x506
+
+All three of its framebuffers mean the drawable, so all three resolve
+to gh.fbo, their own attachments were skipped as the drawable's are,
+and gh.fbo's private attachments do not suit another app's passes:
+INCOMPLETE_ATTACHMENT, and every draw 0x506 into nothing. 1073741824
+is GLES_PRIVATE_NAME, the range kept for the screen's own objects,
+which a guest should never reach.
+
+glFramebufferRenderbuffer guesses from the only evidence it has when
+the attachment is made: a colour renderbuffer with no GL storage looks
+like the CA drawable's, whose storage comes from
+-renderbufferStorage:fromDrawable: and never through GL. ES is content
+for an app to attach a renderbuffer first and size it afterwards, and
+then the guess is made before the evidence against it exists. The
+glRenderbufferStorage that follows already records what it means --
+"Storage through GL means this is NOT the drawable" -- but only for
+the next guess, never for the one already made.
+
+Nothing could take that guess back. gles_replay_pending returns early
+while the name still means the drawable, and the one caller that could
+have disproved it (the incomplete-framebuffer check) is itself gated
+on the name NOT meaning the drawable. So a framebuffer claimed in
+error stayed claimed for the life of the context, and the comment on
+gles_replay_pending describing the self-correction described a path
+that cannot be reached.
+
+Now a renderbuffer getting storage withdraws the claim from any
+framebuffer that holds it as the skipped COLOUR attachment, and the
+attachments made while the claim stood are replayed. Only that
+framebuffer: one that means the drawable for any other reason is
+untouched, and a real CA drawable cannot match, because its
+renderbuffer never passes through glRenderbufferStorage at all. The
+rotation case patch 0031 exists for goes through the incomplete check
+on a renderbuffer that never gets GL storage, so it is unaffected.
+
+In the same session Minecraft PE, Kitten Cat Simulator, Wipeout 2 and
+SpringBoard each had no framebuffer claimed this way, so this is one
+app's call order and not a general regression -- but any app with that
+order hits it, which is one answer to games that used to work and
+stopped.
+
+---
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 8fb9670..ed38c7f 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -1586,6 +1586,56 @@ static void gles_set_drawable(uint32_t name, bool drawable)
+     }
+ }
+ 
++/*
++ * A renderbuffer has just been given storage through GL, which the drawable's never is: withdraw the drawable's
++ * meaning from any framebuffer that was given it because this renderbuffer had none.
++ *
++ * glFramebufferRenderbuffer guesses from the only evidence it has at the time -- a colour renderbuffer with no GL
++ * storage looks like the CA drawable's, whose storage comes from -renderbufferStorage:fromDrawable: and never from
++ * GL. But ES is perfectly happy for an app to attach a renderbuffer first and size it afterwards, and then the
++ * guess is made before the evidence against it exists. Nothing could take it back: gles_replay_pending refuses
++ * while the name still means the drawable, and the one caller that could have proved the guess wrong is itself
++ * gated on it not meaning the drawable. So the claim stood for the life of the context.
++ *
++ * NFL Pro 2013 does exactly this, for all three of its framebuffers:
++ *
++ *   DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741824, status 0x8cd6) -- this draw produces nothing
++ *     then: glBindFramebuffer(0) with fb 2 bound  [the drawable]
++ *     then: glBindFramebuffer(0) with fb 1 bound  [the drawable]
++ *     then: glBindFramebuffer(0) with fb 3 bound  [the drawable]
++ *     GL holds: color0=texture(1073741824) depth=renderbuffer(1073741824) stencil=renderbuffer(1073741824)
++ *   glDrawElements(ES2)(mode=0x4, count=6) -> GL error 0x506
++ *
++ * Its own attachments were skipped as the drawable's are, every pass landed on gh.fbo, and gh.fbo's private
++ * attachments do not suit another app's passes -- INCOMPLETE_ATTACHMENT, and every draw 0x506 into nothing. The
++ * game rendered a black screen for as long as it was open.
++ *
++ * Only a framebuffer whose skipped COLOUR attachment is this very renderbuffer is withdrawn, so a framebuffer that
++ * means the drawable for any other reason is untouched, and a real CA drawable can never match: its renderbuffer
++ * does not come through here at all.
++ */
++static void gles_rb_storage_undoes_drawable(uint32_t rb)
++{
++    g_autoptr(GList) names = NULL;
++    GList *l;
++
++    if (!rb || !gh.fbo_drawable || !gh.fbo_pending) {
++        return;
++    }
++    names = g_hash_table_get_keys(gh.fbo_drawable);   /* a copy: gles_set_drawable edits the table */
++    for (l = names; l; l = l->next) {
++        GlesPending *pend = g_hash_table_lookup(gh.fbo_pending, l->data);
++
++        if (!pend || !pend->at[0].set || pend->at[0].texture || pend->at[0].obj != rb) {
++            continue;
++        }
++        fprintf(stderr, "[gles] renderbuffer %u has storage of its own, so framebuffer %u is not the drawable "
++                "after all; the attachments it made while it was are going on now\n",
++                rb, GPOINTER_TO_UINT(l->data));
++        gles_set_drawable(GPOINTER_TO_UINT(l->data), false);
++    }
++}
++
+ /* Every attachment change, with the role it left the framebuffer in. Which
+  * framebuffer is the drawable decides where a whole pass lands, and getting it
+  * wrong sends a render-to-texture to the screen with no error anywhere. */
+@@ -9929,6 +9979,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+             gles_charge(table, key, old, NULL);
+             return gles_reject(error);
+         }
++        /* Done last, and only once the storage took: an app that attaches a renderbuffer before sizing it has
++         * just disproved the guess glFramebufferRenderbuffer made about it. */
++        gles_rb_storage_undoes_drawable(gh.bound_renderbuffer);
+         return 0;
+     }
+ 
+-- 
+2.43.0
