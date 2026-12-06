@@ -73,7 +73,7 @@ enum Reports {
         // after it would have gone the same way. A setting that does not reach the report is a question that has
         // to be asked instead, and asking costs a round trip that the person is paying for.
         let known = ["viewMode", "appearance", "homeInterface", "autoCool", "smoothSound", "keepState", "passBattery", "reportCharger", "mirrorVibration", "passMotion",
-                     "cellularModem", "enableUSB", "verboseBoot", "kernelConsole", "passLocation", "netRestricted", "netLAN", "codeCacheMB", "fastGL", "noPCREL", "rect2d", "diag", "sharpPixels", "coolMode",
+                     "cellularModem", "enableUSB", "verboseBoot", "kernelConsole", "passLocation", "netRestricted", "netLAN", "codeCacheMB", "fastGL", "noPCREL", "installdOnThree", "chargerFollowsPhone", "rect2d", "diag", "sharpPixels", "coolMode",
                      "wifiNetwork", "debugPort", "rawKeyboard", "microphone", "glRenderer", "glCapture", "pvrtcNative", "tiltSensitivity", "simulatesLocation", "sixSettings"]
         func show(_ key: String) -> String? { defaults.object(forKey: key).map { "\(key)=\($0)" } }
         // iOS keeps its own preferences in the same place; those are not ours and say nothing about a device.

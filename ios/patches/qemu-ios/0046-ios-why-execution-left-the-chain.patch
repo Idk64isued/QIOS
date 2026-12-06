@@ -1,0 +1,112 @@
+From 8946b35415cd2ec64b4bd6bce21021d92ce72cbf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 22:18:59 -0700
+Subject: [PATCH 46/47] ios: count why execution came back to the dispatch loop
+
+A translated block holds about five instructions, and the loop sees one every
+two or three -- so roughly every other block execution leaves the chain and
+comes back here, hundreds of thousands of times a second on a device doing
+nothing. The cost of the engine is paid per return, and nothing said why they
+happen.
+
+Four reasons, and they call for completely different things. The block was
+chained, and this is the first time through. The previous block's slot for
+this exit was already pointed at something else, so there was nowhere to
+record this one. The
+block spans two pages, which system emulation never allows a direct jump to.
+Or there was no previous block at all -- an exception, an interrupt, or a
+goto_ptr that missed the jump cache.
+
+Counting them is the difference between a fix and a guess: the first is
+unavoidable, the second is a cache-shape problem, the third is a page-boundary
+problem, and the fourth is the jump cache.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ accel/tcg/cpu-exec.c            | 23 +++++++++++++++++++++++
+ accel/tcg/tcg-accel-ops-mttcg.c | 12 ++++++++++++
+ 2 files changed, 35 insertions(+)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index d73aa8b..2240460 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -504,6 +504,17 @@ uint64_t it_acct_tb_end[4];
+ uint64_t it_acct_isjmp[16];
+ /* Instructions and blocks as *translated*, which is not what insn/blk counts. */
+ uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
++/*
++ * Why execution came back to this loop instead of staying in the chain.
++ *   0  it was chained: the previous block's jump slot was patched to this one
++ *   1  the previous block's slot for this exit was already pointed elsewhere
++ *   2  this block spans two pages, so nothing may jump straight to it
++ *   3  there was no previous block: an exception, an interrupt, a goto_ptr miss
++ * A device doing nothing comes back here a few hundred thousand times a second,
++ * and the whole cost of that is paid per return. Which of the four it is decides
++ * entirely what, if anything, can be done about it.
++ */
++uint64_t it_acct_chain[4];
+ /* The budget a block was given, and how many were given one, for its mean. */
+ uint64_t it_acct_budget_sum, it_acct_budget_n;
+ /* Which interrupt was delivered, by CPU_INTERRUPT_* bit. */
+@@ -1154,6 +1165,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+ 
+         while (!cpu_handle_interrupt(cpu, &last_tb)) {
+             TranslationBlock *tb;
++            bool spans_two_pages = false;
+             TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+             s.cflags = cpu->cflags_next_tb;
+ 
+@@ -1202,10 +1214,21 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+              * for the second page can change.
+              */
+             if (tb_page_addr1(tb) != -1) {
++                spans_two_pages = last_tb != NULL;
+                 last_tb = NULL;
+             }
+ #endif
+             /* See if we can patch the calling TB. */
++            if (unlikely(it_acct_on)) {
++                if (!last_tb) {
++                    it_acct_chain[spans_two_pages ? 2 : 3]++;
++                } else if (tb_exit < 2
++                           && qatomic_read(&last_tb->jmp_dest[tb_exit]) != 0) {
++                    it_acct_chain[1]++;
++                } else {
++                    it_acct_chain[0]++;
++                }
++            }
+             if (last_tb) {
+                 tb_add_jump(last_tb, tb_exit, tb);
+             }
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index b14774a..2471189 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -124,6 +124,7 @@ extern uint64_t it_acct_budget_sum, it_acct_budget_n;
+ extern uint64_t it_acct_irqbit[32];
+ extern uint64_t it_acct_isjmp[16];
+ extern uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
++extern uint64_t it_acct_chain[4];
+ 
+ /* The CF_* bits by name, so a "same-pc miss" says what differed. */
+ static const char *acct_cflag_name(int bit)
+@@ -302,6 +303,17 @@ static void mttcg_acct_dump(int64_t now)
+             fprintf(stderr, "\n");
+         }
+     }
++    {
++        uint64_t back = it_acct_chain[0] + it_acct_chain[1]
++                      + it_acct_chain[2] + it_acct_chain[3];
++
++        if (back) {
++            fprintf(stderr, "[acct]   back in the loop: chained %.1f%%  slot already taken %.1f%%  "
++                    "block spans two pages %.1f%%  nothing to chain from %.1f%%\n",
++                    100.0 * it_acct_chain[0] / back, 100.0 * it_acct_chain[1] / back,
++                    100.0 * it_acct_chain[2] / back, 100.0 * it_acct_chain[3] / back);
++        }
++    }
+     for (int b = 0; b < 32; b++) {
+         if (it_acct_irqbit[b]) {
+             fprintf(stderr, "[acct]   interrupt %s (bit %d) x%" PRIu64 "\n",

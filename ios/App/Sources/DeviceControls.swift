@@ -126,6 +126,7 @@ final class DeviceControls: ObservableObject {
     }
     var passBattery: Bool { Self.setting("passBattery", default: true) }
     var reportCharger: Bool { Self.setting("reportCharger", default: true) }
+    var chargerFollowsPhone: Bool { Self.setting("chargerFollowsPhone", default: true) }
     var passMotion: Bool { Self.setting("passMotion", default: false) }
     var mirrorVibration: Bool { Self.setting("mirrorVibration", default: true) }
 
@@ -172,6 +173,7 @@ final class DeviceControls: ObservableObject {
         // charger and the battery switched off for every device opened afterwards.
         unsupported.removeAll()
         powerSaid = nil
+        grantApplied = nil
         UIDevice.current.isBatteryMonitoringEnabled = true
         applyPowerState()
         if passMotion { startMotion() }
@@ -269,7 +271,10 @@ final class DeviceControls: ObservableObject {
         let raw = device.batteryLevel
         guard raw >= 0 else { return }   // -1 while monitoring is still starting
         let level = Int((raw * 100).rounded())
-        let charging = device.batteryState == .charging || device.batteryState == .full ? 1 : 0
+        // 1 is charging and 2 is not; 0 is "auto" (charge when USB says so), which is not "off" -- sending 0 for
+        // "not charging" was asking the machine to decide. Driven by the same answer as the charger, so the PMU (the
+        // iPod touch 2G's only way to show one) and the USB grant never disagree.
+        let charging = chargerWanted ? 1 : 2
         if let last = lastBattery, last.level == level, last.charging == charging { return }
         lastBattery = (level, charging)
         if !battery(Int32(level), Int32(charging)) { unsupported.insert("battery") }
@@ -279,26 +284,58 @@ final class DeviceControls: ObservableObject {
     /// is also what keeps a device awake while you are looking at it.
     /// What was last said to the machine, so a change is reported once rather than twice a second.
     private var powerSaid: Bool?
+    /// The charger grant the guest has actually read (set and then enumerated), so a change replugs once.
+    private var grantApplied: Bool?
+
+    /// Whether the device should think a charger is attached.
+    ///
+    /// Following this phone is the point: plug the real cable in and the emulated device sees a charger, pull it
+    /// out and it stops -- the same way the battery indicator has always followed this phone's charge. The
+    /// switch underneath is a virtual cable for when there is no real one, or when a device should think it is
+    /// charging while this phone is not.
+    private var chargerWanted: Bool {
+        guard chargerFollowsPhone else { return reportCharger }
+        let state = UIDevice.current.batteryState
+        return state == .charging || state == .full
+    }
 
     func applyPowerState() {
         // A no from a machine that has not booted yet means "not yet", not "never": the device models these calls
         // reach are built as the guest comes up. Writing that down as unsupported is how a device could end up
         // with the charger switched off for good because it was asked a second too early.
         let believable = hasBooted
-        if !unsupported.contains("usb"), let connect = qemu?.usbConnection, !connect(reportCharger), believable {
+        let wanted = chargerWanted
+
+        // The cable stays in, always, as in the Mac app (it never pulls it in normal use). Pulling it to mean "not
+        // charging" also cut the USB bridge and lockdown, and on the iPod touch 2G parks its whole USB stack.
+        if !unsupported.contains("usb"), let connect = qemu?.usbConnection, !connect(true), believable {
             unsupported.insert("usb")
         }
-        if !unsupported.contains("charger"), let charger = qemu?.usbCharger, !charger(reportCharger), believable {
-            unsupported.insert("charger")
+        // The grant goes in before anything is replugged: the guest reads it when the port enumerates, so a grant
+        // set after the cable (the old order) arrived after the only read that mattered -- which is how 3.2 and
+        // 4.3.5 "took it" and showed nothing. A grant that changed on a running device needs one replug to be read.
+        if !unsupported.contains("charger"), let charger = qemu?.usbCharger {
+            if !charger(wanted) {
+                if believable { unsupported.insert("charger") }
+            } else if believable, let applied = grantApplied, applied != wanted,
+                      let connect = qemu?.usbConnection, !unsupported.contains("usb") {
+                _ = connect(false)
+                _ = connect(true)
+            }
+            if believable { grantApplied = wanted }
         }
-        // Said out loud, because until now nothing anywhere recorded whether this worked. "The charger never
-        // shows up" and "the charger was never asked for" read identically in every log so far.
-        if believable, powerSaid != reportCharger {
-            powerSaid = reportCharger
-            let missing = ["usb", "charger"].filter { unsupported.contains($0) }
-            LTMLog.note("Charger: told the device a charger is \(reportCharger ? "plugged in" : "unplugged")"
-                + (missing.isEmpty ? " and it took it."
-                   : ", and it refused: \(missing.joined(separator: ", ")). This device cannot report one."))
+        // The PMU's half (the iPod touch 2G has no charger grant at all; this is its only way to show one).
+        lastBattery = nil
+        if passBattery { applyBattery() }
+
+        // Said out loud, because until now nothing anywhere recorded whether this worked.
+        if believable, powerSaid != wanted {
+            powerSaid = wanted
+            LTMLog.note("Charger: told the device a charger is \(wanted ? "plugged in" : "unplugged")"
+                + (chargerFollowsPhone ? " (following this phone\u{2019}s own cable)" : " (the switch, not this phone)")
+                + (unsupported.contains("charger")
+                   ? ". This machine has no charger grant, so only the battery's charging state carries it."
+                   : ", grant set before the port was read."))
         }
     }
 

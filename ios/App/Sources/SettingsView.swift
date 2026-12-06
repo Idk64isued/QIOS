@@ -32,8 +32,10 @@ struct DeviceSettingsView: View {
     @AppStorage("appearance") private var appearance = "system"
     @AppStorage("homeInterface") private var homeInterface = HomeInterface.classic.rawValue
     @AppStorage("noPCREL") private var noPCREL = false
+    @AppStorage("installdOnThree") private var installdOnThree = false
     @AppStorage("passBattery") private var passBattery = true
     @AppStorage("reportCharger") private var reportCharger = true
+    @AppStorage("chargerFollowsPhone") private var chargerFollowsPhone = true
     @AppStorage("mirrorVibration") private var mirrorVibration = true
     @AppStorage("passMotion") private var passMotion = false
     @AppStorage("tiltSensitivity") private var tiltSensitivity = 1.0
@@ -44,7 +46,7 @@ struct DeviceSettingsView: View {
     @AppStorage("enableUSB") private var enableUSB = false
     @AppStorage("netRestricted") private var netRestricted = false
     @AppStorage("netLAN") private var netLAN = false
-    @AppStorage("wifiNetwork") private var wifiNetwork = false
+    @AppStorage("wifiNetwork") private var wifiNetwork = true
     @AppStorage("debugPort") private var debugPort = false
     @AppStorage("verboseBoot") private var verboseBoot = false
     @AppStorage("kernelConsole") private var kernelConsole = false
@@ -115,7 +117,14 @@ struct DeviceSettingsView: View {
 
             SettingsCard("This phone stands in for", symbol: "iphone.radiowaves.left.and.right") {
                 toggle("Battery", "The device shows this phone\u{2019}s charge.", isOn: $passBattery)
-                toggle("Charger", "Report a charger plugged in.",
+                toggle("Follow this phone", "The device sees a charger exactly when this phone does.",
+                       detail: "Plug this phone in and the old status bar shows a charger; unplug it and it "
+                           + "stops \u{2014} the same way the battery indicator already follows this phone\u{2019}s "
+                           + "charge.\n\nTurn this off to use the switch below instead, which is a virtual cable: "
+                           + "useful when there is no real one, or to keep a device awake and charging while this "
+                           + "phone is not.",
+                       isOn: $chargerFollowsPhone, onChange: { _ in controls?.applyPowerState() })
+                toggle("Charger", "Report a charger plugged in. Used when the switch above is off.",
                        detail: "Report a plugged-in charger, which also stops the device idle-sleeping.",
                        isOn: $reportCharger, onChange: { _ in controls?.applyPowerState() })
                 toggle("Vibration", "When the device buzzes, this phone buzzes.",
@@ -237,6 +246,9 @@ struct DeviceSettingsView: View {
                     toggle("Faster block lookup", "Experimental. May make everything quicker. Next boot.",
                            detail: "The emulator keeps a small table of where it put each piece of translated code, so the next time that code runs it does not have to go looking. Every device throws that whole table away about eight thousand times a second, and most of the time it looks something up the table is empty.\n\nThe reason is a translation mode that lets a piece of code sit at any address. It buys very little here and it costs the table: a piece of code that could be anywhere cannot be found by its address, so when one piece is thrown out, all of them are.\n\nThis turns that mode off. The engine has always had both ways of working and this asks for the older one. It is experimental, it touches the part that runs the device\u{2019}s own instructions, and nobody has run it this way before \u{2014} so if a device misbehaves or will not boot, turn it back off. Takes effect on the next boot.",
                            isOn: $noPCREL)
+                    toggle("Device installer on iOS 3", "Experimental. Apps on 3.1 and later go through installd.",
+                           detail: "On iOS 4 and 5 apps already install the way iTunes did it: the device\u{2019}s own installer unpacks the app, registers it and tells the Home screen. iOS 3 was kept on the hand-written path because this app believed only iOS 4 devices were prepared with AppSync \u{2014} which lets installd accept an app that is not App Store-signed. That was wrong: the Mac app prepares the iPod touch 2G from 2.1.1, and the iPhone 3G, 3GS and iPad from 3.x, with it.\n\nThis sends apps on iOS 3.1 and later to installd first. If installd turns an app down, it is copied in by hand exactly as before, so the worst case is a slower install. Devices prepared without AppSync (the original iPhone and the first iPod touch) will always fall back. Turn it off if installs on iOS 3 get worse.",
+                           isOn: $installdOnThree)
                     toggle("Verbose boot", "Kernel messages instead of the logo.",
                            detail: "The kernel\u{2019}s messages scroll on the device\u{2019}s screen instead of the Apple logo, so a slow or stuck boot shows where it is. Takes effect on the next boot.",
                            isOn: $verboseBoot)

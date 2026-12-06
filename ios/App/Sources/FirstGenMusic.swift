@@ -338,6 +338,15 @@ extension GuestAgent {
         let was = (plist["DBVersion"] as? NSNumber)?.intValue ?? 0
         guard was > 2 else { return }
 
+        // Checkpoint.xml cannot be the test on its own: its write fails (error 5) on a stock 2.2.1, so it says 4
+        // forever, and deciding from it alone rewrote lockdownd's store and restarted lockdownd on every song
+        // imported. lockdownd's override is what it actually goes by, so a 2 already there means this is done.
+        if let data = await getFile(Self.lockdownArk),
+            let ark = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+            let set = (ark["com.apple.mobile.iTunes-DBVersion"] as? NSNumber)?.intValue, set <= 2 {
+            return
+        }
+
         // Two ways to say it, because the obvious one does not work here. Checkpoint.xml holds the defaults
         // lockdownd starts from, and writing it back came out as "Put failed: error 5 (Input/output error)" on a
         // stock 2.2.1 -- that file will not be overwritten in place whatever the agent is allowed to do.
@@ -406,7 +415,8 @@ extension GuestAgent {
                             paths: ["/var/mobile/Media/iTunes_Control",
                                     "/var/mobile/Media/iTunes_Control/iTunes",
                                     "/var/mobile/Media/iTunes_Control/Music",
-                                    FirstGenMusic.musicFolder],
+                                    FirstGenMusic.musicFolder,
+                                    FirstGenArtwork.folder],
                             what: "make the music folders")
         // And proof that they are there. lt-mkdirs cannot report a failure -- it exits 0 whatever happened -- so
         // without this the next thing to notice a missing folder is the song copy, three megabytes later, with
@@ -440,6 +450,31 @@ extension GuestAgent {
         }
         try await runHelper(uid: 501, gid: 501, paths: [guestAudio], what: "give the song to the Music app")
 
+        // The cover, the way the Mac app does it on these versions (FirstGenLibrary): three thumbnails as raw pixels
+        // in .ithmb files and an ArtworkDB naming them. A cover that cannot be drawn costs the song nothing.
+        var art: (id: UInt32, thumbnails: [[String: Any]])?
+        if let cover = song.artwork, let picture = try? FirstGenArtwork.picture(at: cover) {
+            let used = songs.compactMap { ($0["art"] as? NSNumber)?.uint32Value }
+            let id = (used.max() ?? FirstGenArtwork.firstArtworkID - 1) + 1
+            var thumbnails: [[String: Any]] = []
+            var paths: [String] = []
+            for format in FirstGenArtwork.artworkFormats {
+                let name = "F\(format.id)_\(id).ithmb"
+                guard let drawn = try? FirstGenArtwork.pixels(
+                        of: picture, in: format, file: ":" + name, offset: 0),
+                    await putData(drawn.0, guestPath: FirstGenArtwork.folder + "/" + name, mode: "0644")
+                else { thumbnails = []; break }
+                thumbnails.append(drawn.1.record)
+                paths.append(FirstGenArtwork.folder + "/" + name)
+            }
+            if !thumbnails.isEmpty {
+                try? await runHelper(uid: 501, gid: 501, paths: paths, what: "give the cover to the Music app")
+                art = (id, thumbnails)
+            } else {
+                log("Music: the cover for \(song.title) couldn\u{2019}t be written; the song goes in without it.")
+            }
+        }
+
         songs.append([
             "name": name,
             "title": (tags["title"] as? String) ?? song.title,
@@ -452,9 +487,13 @@ extension GuestAgent {
             "rate": NSNumber(value: UInt32(clamping: (tags["sample_rate"] as? Int) ?? 44100)),
             "ms": NSNumber(value: UInt32(clamping: Int((tags["duration_ms"] as? Double) ?? 0))),
         ])
+        if let art {
+            songs[songs.count - 1]["art"] = NSNumber(value: art.id)
+            songs[songs.count - 1]["thumbs"] = art.thumbnails
+        }
 
         progress("Adding \(song.title) to Music\u{2026}")
-        let tracks: [FirstGenMusic.Track] = songs.enumerated().map { position, entry in
+        var tracks: [FirstGenMusic.Track] = songs.enumerated().map { position, entry in
             let file = (entry["name"] as? String) ?? ""
             func text(_ key: String) -> String? {
                 let value = (entry[key] as? String) ?? ""
@@ -471,8 +510,29 @@ extension GuestAgent {
                 bytes: (entry["bytes"] as? NSNumber)?.uint32Value ?? 0,
                 milliseconds: (entry["ms"] as? NSNumber)?.uint32Value ?? 0,
                 sampleRate: (entry["rate"] as? NSNumber)?.uint32Value ?? 44100,
-                artist: text("artist"), album: text("album"), genre: text("genre")
+                artist: text("artist"), album: text("album"), genre: text("genre"),
+                artwork: (entry["art"] as? NSNumber)?.uint32Value
             )
+        }
+        // The covers' database goes first, as upstream writes it: a track naming a cover the database does not
+        // hold yet is the one ordering that can show a broken image.
+        let covers: [FirstGenArtwork.Image] = zip(songs, tracks).compactMap { entry, track in
+            guard let id = track.artwork,
+                let thumbs = (entry["thumbs"] as? [[String: Any]])?.compactMap(FirstGenArtwork.Thumbnail.init(record:)),
+                !thumbs.isEmpty
+            else { return nil }
+            return FirstGenArtwork.Image(id: id, songID: track.persistentID, thumbnails: thumbs)
+        }
+        if !covers.isEmpty {
+            if await putData(FirstGenArtwork.make(covers), guestPath: FirstGenArtwork.databasePath, mode: "0644") {
+                try? await runHelper(uid: 501, gid: 501, paths: [FirstGenArtwork.databasePath],
+                                     what: "hand the covers to the Music app")
+                log("ArtworkDB now holds \(covers.count) cover(s)")
+            } else {
+                // No track may name a cover the device has no record of.
+                for i in tracks.indices { tracks[i].artwork = nil }
+                log("Music: the covers\u{2019} database couldn\u{2019}t be written; songs go in without covers.")
+            }
         }
         var database = FirstGenMusic.make(tracks, databaseID: 0x4C54_4D44_4200_0001)
         if let hex = await firstGenIdentity(), let id = FirstGenMusic.fireWireID(hex) {

@@ -319,6 +319,45 @@ enum MachOSignature {
         return done
     }
 
+    /// Takes LC_CODE_SIGNATURE out of every slice, leaving the signature bytes in place but unreferenced.
+    ///
+    /// Not a fix: an experiment. iPhone OS 2 kills a *static* program that has no signature -- DP 4 proved that
+    /// with exit 137 -- and it kills a *dynamic* one that has an ad-hoc signature, which DP X proved with
+    /// lt-notify. Those two facts cannot both be the whole rule, and this is how to find out which half is
+    /// wrong: run a dynamic program with no signature at all and see which way it falls.
+    ///
+    /// The load command is lifted out and the ones after it slide up; the header's count and total size come
+    /// down to match. Nothing else moves, so every file offset in the binary is still right.
+    /// Whether any slice of `data` carries an LC_CODE_SIGNATURE.
+    nonisolated static func hasSignature(_ data: Data) -> Bool {
+        slices(data).contains { signatureCommand(data, slice: $0) != nil }
+    }
+
+    @discardableResult
+    nonisolated static func strip(_ url: URL) throws -> Int {
+        var data = try Data(contentsOf: url)
+        var removed = 0
+        for slice in slices(data) {
+            guard let at = signatureCommand(data, slice: slice) else { continue }
+            let size = Int(le32(data, at + 4))
+            let magic = le32(data, slice)
+            let count = Int(le32(data, slice + 16))
+            let total = Int(le32(data, slice + 20))
+            let first = slice + (magic == machoMagic64 ? 32 : 28)
+            let end = first + total
+            guard size >= 8, count > 1, end <= data.count, at + size <= end else { continue }
+            let tail = data[data.startIndex + at + size ..< data.startIndex + end]
+            data.replaceSubrange(data.startIndex + at ..< data.startIndex + end,
+                                 with: tail + Data(repeating: 0, count: size))
+            write32le(&data, slice + 16, UInt32(count - 1))
+            write32le(&data, slice + 20, UInt32(total - size))
+            removed += 1
+        }
+        guard removed > 0 else { return 0 }
+        try data.write(to: url, options: .atomic)
+        return removed
+    }
+
     /// The file offset of a slice's signature, from its LC_CODE_SIGNATURE.
     private static func signatureOffset(_ data: Data, slice: Int) -> Int? {
         guard let at = signatureCommand(data, slice: slice) else { return nil }
@@ -339,6 +378,16 @@ enum MachOSignature {
     private static func isStale(_ state: State) -> Bool {
         if case .stale = state { return true }
         return false
+    }
+
+    /// Mach-O's own header fields are little-endian, unlike everything inside a signature.
+    private static func write32le(_ data: inout Data, _ offset: Int, _ value: UInt32) {
+        guard offset >= 0, offset + 4 <= data.count else { return }
+        let i = data.startIndex + offset
+        data[i] = UInt8(value & 0xFF)
+        data[i + 1] = UInt8((value >> 8) & 0xFF)
+        data[i + 2] = UInt8((value >> 16) & 0xFF)
+        data[i + 3] = UInt8((value >> 24) & 0xFF)
     }
 
     private static func write32be(_ data: inout Data, _ offset: Int, _ value: UInt32) {

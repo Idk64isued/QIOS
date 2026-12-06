@@ -211,8 +211,8 @@ leave a device unbootable.
 
 **iOS 4 and later: the device's own installer.** This is how the Mac app installs (over USB, with
 `ideviceinstaller`) and how iTunes did: `installd` unpacks the app, places it, registers it and tells SpringBoard, which
-draws its icon like any other app's. Preparation bakes AppSync into installd (every iOS 4-capable recipe has
-`appsync: true`), so a decrypted, unsigned app is accepted. Without USB the app reaches installd from inside the guest:
+draws its icon like any other app's. Preparation bakes AppSync in (the catalog has `appsync: true` for the
+iPod touch 2G from 2.1.1 and the iPhone 3G, 3GS and iPad from 3.x; only the original iPhone and first iPod touch lack it), so a decrypted, unsigned app is accepted. Without USB the app reaches installd from inside the guest:
 the .ipa is copied to `/var/mobile/Media/PublicStaging/` (the folder installation_proxy itself stages into) and
 `lt-install` (ios/guest-helper) calls
 `MobileInstallationInstall(path, {ApplicationType: User}, NULL, path)`, the call jailbreak-era `ipainstaller` made.

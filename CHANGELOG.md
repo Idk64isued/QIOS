@@ -3,6 +3,98 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.3
+
+We read the source we are porting -- all of it, area by area, against our own -- and it overturned more than it
+confirmed. Several things this changelog said in its first draft were wrong, and so were some things older updates
+said. They are corrected here rather than quietly dropped.
+
+**Apps on iPhone OS 2: last week's headline was wrong**
+- **"A dynamically linked program is refused and a static one is not" compared two different things.** The static
+  helper (lt-mkdirs) carries an ad-hoc signature; the dynamic ones (lt-notify, lt-install) carried **none at all** --
+  build.py only signed the one helper that needs entitlements. And the dynamic ones are laid out in the iOS 3.1
+  binding format (LC_DYLD_INFO_ONLY), which upstream's own fit check says 2.x and 3.0 dyld cannot read. Three
+  differences, read as one.
+- **Every helper is signed now**, exactly as the static ones that run. Control 2 compares like with like, and says
+  so in the log ("signed like lt-mkdirs"); if dyld itself objects to the format, its own words are quoted.
+- **Control 3 could never have run.** It strips the helper's signature, and there was none to strip, so it was
+  skipped without a word. With the helpers signed it runs, and the two lines together say whether 2.x wants a
+  signature on a dynamic program -- and whether the binding format is the wall.
+- **AppSync is on far more devices than this app believed.** The Mac app's catalog prepares the iPod touch 2G from
+  2.1.1, and the iPhone 3G, 3GS and iPad from 3.x, with AppSync; only the original iPhone and the first iPod touch
+  go without. Our README said "iOS 4-capable recipes" only, and that is why iOS 3 never tried installd.
+
+**Added**
+- **Device installer on iOS 3** (Settings, experimental, off by default). Apps on 3.1 and later go to installd first,
+  the way iOS 4 and 5 already do, and are copied in by hand as before if it says no.
+- **Cover art on iPhone OS 1 and 2.** Upstream has always done it -- an ArtworkDB and three raw-pixel thumbnails per
+  cover -- and we had written down that it did not, from reading only its USB media sync. Ported as it is.
+- **Wi-Fi is on by default**, read so the default actually reaches the emulator.
+
+**Fixed**
+- **Cool mode never reached the screen at boot.** It was passed as `-global ipodtouch.lcd.refresh-hz=30`, which
+  QEMU splits at the first dot. It goes through the shared boot code's long form now, which also slows the touch
+  panel's reports to match.
+- **Closing the app shut the device down the one way the emulator's own source calls broken** on 3.1.3 (the
+  power-off gesture, which can leave the volume needing repair). It asks iOS to halt through the agent first, as the
+  Mac app does, and uses the gesture only when the agent is not answering.
+- **The charger.** Three mistakes, all visible in upstream's version: "not charging" pulled the virtual cable out
+  (taking the USB bridge with it, and parking the iPod touch 2G's whole USB stack); the charger grant was set
+  *after* the cable, so the guest had already read the port by the time it arrived -- exactly "3.2 and 4.3.5 took it
+  and showed nothing"; and "not charging" was sent as 0, which means *auto*, not off. The cable stays in now, the
+  grant goes first and a change replugs once, and the battery's charging state (the 2G's only way to show it) is
+  driven by the same answer.
+- **The iPod's Connect-to-iTunes screen could come back.** Clearing the brick flag is half of it: lockdownd sets it
+  again at boot until iTunesHasConnected is set too, which upstream's lockdown tool does on every legacy iPod. Both
+  are written now.
+- **iPhone OS 2 music restarted lockdownd on every song.** It decided from Checkpoint.xml, whose write always fails
+  there, so the value never looked changed. It checks lockdownd's own store first.
+- **Covers are redrawn into plain RGB** before they are encoded, as the Mac app does. One straight out of a file can
+  be CMYK, grayscale or colour-profiled, which an old decoder may choke on -- a suspect for the song that crashes
+  Music, untested.
+
+**The charger, answered**
+- **The iPod touch 2G cannot report one at all** -- `and it refused: charger. This device cannot report one.`
+  That is the machine, not the app.
+- **iPhone OS 3.2 and iOS 4.3.5 both took it** -- `told the device a charger is plugged in and it took it` --
+  and still showed nothing. So the setting arrives and the OS does not believe it: older iOS asks the
+  power-management chip, newer iOS believes the USB controller, and only one of those is being told.
+- **And it follows this phone now.** "Follow this phone" is on by default: plug the real cable in and the device
+  sees a charger, pull it out and it stops, the same way the battery indicator has always followed this phone's
+  charge. The old switch stays underneath as a virtual cable.
+
+**The engine, no longer a mystery and not what it looked like**
+- **A translated block holds 4.6 to 5.3 instructions**, and ends on a branch: `NORETURN 80% JUMP 20%` on every
+  device. That is a direct branch four times out of five and an indirect one the rest -- which is simply what
+  ARM code looks like. There is nothing pathological in the translator, and the "three instructions a block"
+  scare was the wrong number being read the wrong way.
+
+- **The real question is why execution keeps coming back to the dispatch loop** (patch 0046). Blocks hold five
+  instructions; the loop sees one every two or three. So roughly every other block execution leaves the chain,
+  hundreds of thousands of times a second on a device doing nothing, and the engine's whole cost is paid per
+  return. Four reasons, each calling for something completely different: the block was chained; the previous
+  block's slot for that exit was already pointed at something else, so there was nowhere to record this one; the
+  block spans two pages, which system emulation never allows a direct jump to; or there was nothing to chain
+  from. They are counted now.
+
+**Music on iPhone OS 2**
+- **The decoder says it gave up and not where** (patch 0047). The reason string covered the DMA walk and 2.2.1
+  came back with "no reason recorded", so it is failing past it. Everything after the walk has eleven ways out;
+  rather than name eleven by hand, the line number is recorded. The source is right here.
+
+**Caught in review, before this shipped**
+- **Patch 0047 would have printed one line and swallowed the rest.** The once-per-change guard compared the
+  reason, and the reason is now cleared at the start of every call -- so all eleven give-up sites past the DMA
+  walk share the single string "no reason recorded". The first failure would have printed and every later move
+  to a *different line* would have been silent, which is the one thing the patch exists to show. It compares the
+  line as well now.
+- **Patch 0046's own report overstated what it measures.** It said "both slots used" where the counter really
+  means "the slot this exit needs was already pointed somewhere else" -- a block can be refused a chain with its
+  other slot still free. Renamed in the log line and in the patch.
+- **The signature stripper was checked against a real Mach-O** rather than read and trusted: the file length
+  does not move, LC_CODE_SIGNATURE is gone, the command count and `sizeofcmds` come down by exactly that command,
+  every other load command still parses and the code bytes are untouched.
+
 ## Halcyon 10.2
 
 The first measurements came back, and two of them were wrong because of how they were taken. Both are fixed here,

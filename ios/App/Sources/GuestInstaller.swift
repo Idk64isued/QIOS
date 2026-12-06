@@ -162,7 +162,13 @@ extension GuestAgent {
         // Not on iOS 6. There installd has refused every app this way (-1, whatever it was given), and Update 55 —
         // which never asked it — installed eBay on that same device on 22 Nov 2026 with the sequence in step 6 below:
         // "iOS rebuilt its app list with eBay in it", and every earlier app came back with it. That is the route.
-        if major >= 4, major < 6, ops.contains("spawn"), !installdRefuses {
+        // And, behind a setting, iOS 3.1 and later: the Mac app's catalog bakes AppSync into the iPod touch 2G from
+        // 2.1.1 and into the iPhone 3G, 3GS and iPad from 3.x -- not only "iOS 4-capable recipes", as this used to
+        // say -- and lt-install's binding format is the one dyld reads from 3.1. Below 3.1 lt-install cannot load.
+        let minorVersion = Int((guestVersion ?? "0.0").split(separator: ".").dropFirst().first ?? "0") ?? 0
+        let threeOne = major == 3 && minorVersion >= 1
+            && UserDefaults.standard.bool(forKey: "installdOnThree")
+        if (threeOne || major >= 4), major < 6, ops.contains("spawn"), !installdRefuses {
             if let installed = try await installThroughInstalld(
                 ipa: ipa, bundleID: bundleID, display: display, progress: progress)
             {
@@ -172,7 +178,8 @@ extension GuestAgent {
             // installd's job, which rules out the explanation this code carried for four updates and points at
             // dyld dropping the insertion instead. If that is what happened, it is fixable here and now, so the
             // marker is renamed and installd gets one more chance before the app is copied in by hand.
-            if installdRefuses, !installdRestrictionTried, !installdNeverReached {
+            // Not on iOS 3: that fix renames a marker inside installd, which upstream only ever does from iOS 8.
+            if major >= 4, installdRefuses, !installdRestrictionTried, !installdNeverReached {
                 installdRestrictionTried = true
                 if await fixInstalldRestriction() {
                     installdRefuses = false
@@ -443,37 +450,72 @@ extension GuestAgent {
                 log("Control: couldn\u{2019}t place lt-mkdirs inside the app\u{2019}s folder to compare against.")
             }
 
-            // A second control, and the one that matters now. lt-mkdirs runs there, so a signed program in an
-            // app's folder is fine -- but lt-mkdirs is static, entered straight from the kernel, and the app is
-            // dynamically linked and reached through dyld. That is the one difference left standing.
+            // A second control. lt-mkdirs runs there, so a signed static program in an app's folder is fine. The
+            // app is dynamically linked and reached through dyld, so lt-notify -- this app's own dynamically linked
+            // helper -- is run from the same place.
             //
-            // lt-notify is this app's own dynamically linked helper, signed the same way, and on every iPhone OS
-            // 2 install it has answered with nothing at all -- which is what a program killed before its first
-            // instruction looks like. If it is refused here too, then this was never about apps: it is dyld and
-            // an ad-hoc signature, and the same thing has been quietly happening to our own helper all along.
+            // Until 10.3 this control was not what it said. lt-notify went into the guest with no signature at all
+            // (build.py signed only lt-locate), so "lt-mkdirs runs and lt-notify is refused" compared a signed
+            // static program with an unsigned dynamic one, and was read as "dynamic is refused". It is signed now,
+            // exactly like lt-mkdirs, which leaves dyld as the only difference -- and dyld here means two things:
+            // going through dyld at all, and the 3.1 binding format (LC_DYLD_INFO_ONLY) build.py lays out, which
+            // upstream's own fit check says 2.x and 3.0 dyld cannot read. dyld says so on stderr when that is it.
             if await ensureNotifier() {
                 let dyn = appPath + "/ltm-control-dyld"
-                if let helper = await getFile(GuestNotifyBinary.guestPath),
-                    await putData(helper, guestPath: dyn, mode: "0755") {
+                // This build's own copy, not whatever an older version left in the guest.
+                let helper = GuestNotifyBinary.data
+                if await putData(helper, guestPath: dyn, mode: "0755") {
+                    let signed = MachOSignature.hasSignature(helper)
                     let mark = Self.serialLength()
                     let ran = await run([dyn, "com.apple.mobile.installation_cache_changed"], timeout: 25)
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                     let said = String(decoding: ran?.output ?? Data(), as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if Self.serialSaid("INVALID PAGE", after: mark) {
-                        log("Control 2: lt-notify, dynamically linked and signed the same way, is refused by the "
-                            + "kernel as well. So this is not about apps \u{2014} a signed program that goes "
-                            + "through dyld is refused and a static one is not.")
-                    } else if let ran, ran.status == 0, !said.isEmpty {
-                        log("Control 2: lt-notify runs (exit 0, said \u{201C}\(said)\u{201D}). A dynamically "
-                            + "linked signed program is fine too, so the app\u{2019}s own binary is the odd one.")
+                    let what = "lt-notify (dynamically linked, " + (signed ? "signed like lt-mkdirs" : "unsigned") + ")"
+                    if said.contains("dyld") {
+                        log("Control 2: \(what) was stopped by dyld itself: \u{201C}\(said)\u{201D}. That is the "
+                            + "binding format, not the signature: this helper needs the classic layout 2.x dyld reads.")
+                    } else if Self.serialSaid("INVALID PAGE", after: mark) {
+                        log("Control 2: \(what) is refused by the kernel's page check. Signed the same way as a "
+                            + "static program that runs, so it is the trip through dyld that is refused.")
+                    } else if let ran, ran.status == 0 {
+                        log("Control 2: \(what) runs (exit 0" + (said.isEmpty ? "" : ", said \u{201C}\(said)\u{201D}")
+                            + "). A signed dynamically linked program is fine on this version, so lt-install can "
+                            + "run here too, and the app\u{2019}s own binary is the odd one out.")
                     } else {
-                        log("Control 2: lt-notify answered "
-                            + (ran.map { "exit \($0.status)" } ?? "nothing")
+                        log("Control 2: \(what) answered " + (ran.map { "exit \($0.status)" } ?? "nothing")
                             + (said.isEmpty ? " and said nothing" : ", said \u{201C}\(said)\u{201D}")
                             + ", and the console did not complain.")
                     }
                     _ = await unlink(path: dyn)
+
+                    // Control 3: the same helper with its signature lifted out. Before 10.3 this could never run --
+                    // there was no signature to strip, and it was skipped without a word. Signed against unsigned,
+                    // everything else identical, says whether iPhone OS 2 wants a signature on a dyld program.
+                    let bare = appPath + "/ltm-control-bare"
+                    let local = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("ltm-bare-\(UUID().uuidString)")
+                    var stripped: Data?
+                    if (try? helper.write(to: local)) != nil, ((try? MachOSignature.strip(local)) ?? 0) > 0 {
+                        stripped = try? Data(contentsOf: local)
+                    }
+                    if let stripped, await putData(stripped, guestPath: bare, mode: "0755") {
+                        let mark = Self.serialLength()
+                        let ran = await run([bare, "com.apple.mobile.installation_cache_changed"], timeout: 25)
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        let said = String(decoding: ran?.output ?? Data(), as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let outcome: String
+                        if said.contains("dyld") { outcome = "stopped by dyld: \u{201C}\(said)\u{201D}" }
+                        else if Self.serialSaid("INVALID PAGE", after: mark) { outcome = "refused by the page check" }
+                        else if let ran { outcome = "exit \(ran.status)" + (said.isEmpty ? "" : ", said \u{201C}\(said)\u{201D}") }
+                        else { outcome = "no answer, and the console did not complain" }
+                        log("Control 3: the same helper with no signature: \(outcome). Compare with Control 2.")
+                        _ = await unlink(path: bare)
+                    } else {
+                        log("Control 3: skipped \u{2014} the helper had no signature to take off.")
+                    }
+                    try? FileManager.default.removeItem(at: local)
                 }
             }
         }

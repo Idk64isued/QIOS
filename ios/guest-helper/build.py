@@ -8,8 +8,8 @@ The programs are lt-mkdirs.S (folders and owners), lt-unpack.S (a whole app bund
 (an .ipa to installd, the one that dyld loads: see macho_dyld). Nothing links them: there is no libSystem to link against and no linker left that makes
 32-bit iOS binaries, so this script lays out the executable itself, the way a static iPhone OS 1-3 binary looks:
 __PAGEZERO, one __TEXT segment holding the header and the code, and LC_UNIXTHREAD pointing the PC at the code. The
-kernel maps it and jumps in with sp at argc. iPhone OS 1 had no code signing; 2 and 3 run unsigned code with the
-boot arguments every prepared device has (cs_enforcement_disable=1).
+kernel maps it and jumps in with sp at argc. Every helper carries an ad-hoc signature (see code_signature): iPhone
+OS 1 ignores it, and on 2 and later the kernel's page check wants one even with cs_enforcement_disable=1.
 
 Output: ios/App/Sources/GuestHelperBinary.swift and GuestUnpackBinary.swift (base64), so the app needs no extra
 resource.
@@ -242,7 +242,11 @@ def macho_dyld(code, symbols, entitlements=None, identifier=None):
     LC_LOAD_DYLINKER makes the kernel start dyld, which binds `symbols` from libSystem into __DATA (LC_DYLD_INFO_ONLY
     binding, which dyld has read since 3.1: the stock MBXGLEngine uses it), then jumps to the LC_UNIXTHREAD pc with sp
     at argc, as for a static program. LC_SYMTAB and LC_DYSYMTAB are there and empty because dyld refuses an image
-    without them. No code signature: every prepared device boots with cs_enforcement_disable=1."""
+    without them. Signed ad-hoc like the static helpers (main passes an empty entitlements list where there are none).
+
+    Not for iPhone OS 2 or 3.0 as it stands: LC_DYLD_INFO_ONLY is the 3.1 format, and upstream's own fit check says
+    2.x/3.0 dyld "needs classic relocations" (FirmwareKit SystemEdits/Activation.swift, earlyARMProblem). A dyld that
+    does not know a required load command refuses the image."""
     linkedit = bind_opcodes(symbols, 2)
     strtab_off = len(linkedit)
     linkedit += b"\0" * 4                                            # the string table: "" (and padding)
@@ -324,7 +328,11 @@ def main():
     stale = []
     for source, swift_name, enum, guest_path, doc in HELPERS:
         if source in DYLD_HELPERS:
-            ents = entitlements_plist(ENTITLED[source]) if source in ENTITLED else None
+            # Always signed, as the static helpers are. Until 10.3 only lt-locate was (it needs entitlements), so
+            # lt-notify and lt-install went into the guest with no signature at all -- and iPhone OS 2's refusal of
+            # them was read as "dyld-linked is refused", when the static helper it was compared against was signed
+            # and they were not. Signing them takes that difference away, so what is left to compare is dyld.
+            ents = entitlements_plist(ENTITLED.get(source, []))
             blob, _ = macho_dyld(text_bytes(source), DYLD_HELPERS[source], ents, source[:-2])
         else:
             blob, _ = macho(text_bytes(source), source[:-2])

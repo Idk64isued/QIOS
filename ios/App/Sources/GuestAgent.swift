@@ -222,6 +222,11 @@ final class GuestAgent: ObservableObject {
             return false
         }
         ark["-BrickState"] = false
+        // And the other half, which is what keeps it off. The Mac app's lockdown-tz says lockdownd on 2.x sets the
+        // flag again at boot "until a paired host sets the time or iTunesHasConnected", and it sets
+        // iTunesHasConnected on every legacy iPod (LightTouchServices/Lockdown/lockdown-tz.c). Root-domain keys are
+        // stored here as "-Key", like -BrickState itself.
+        ark["-iTunesHasConnected"] = true
         guard let out = try? PropertyListSerialization.data(fromPropertyList: ark, format: .binary, options: 0) else {
             return false
         }

@@ -1,0 +1,166 @@
+From 61aec302e2ac83375974296a2c7953c606afc43d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 22:18:59 -0700
+Subject: [PATCH 47/47] ios: say where the AMC decoder gave up, not only why
+
+The reason string covered the DMA walk and a 2.2.1 iPod touch came back with
+"no reason recorded" -- so it is failing somewhere past it. Everything after
+the walk (the config block, the codec setup, the packet) has eleven ways out,
+and naming each one by hand is eleven chances to mislabel one. The line number
+cannot be wrong, and the source is right here.
+
+Both are also cleared at the start of each call, so a reason always belongs to
+the failure it is printed with. That is also why the once-per-change guard now
+compares the line and not only the reason: the sites past the walk share one
+reason string, so comparing reasons alone would have printed the first and
+swallowed every later move to a different site -- the whole point of this.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+ hw/arm/ipod_touch_amc.c | 48 ++++++++++++++++++++++++++++-------------
+ 1 file changed, 33 insertions(+), 15 deletions(-)
+
+diff --git a/hw/arm/ipod_touch_amc.c b/hw/arm/ipod_touch_amc.c
+index c6e3dbd..13e09a1 100644
+--- a/hw/arm/ipod_touch_amc.c
++++ b/hw/arm/ipod_touch_amc.c
+@@ -380,6 +380,14 @@ static void amc_decode_fail(IPodTouchAMCState *s)
+  * sitting with no music coming out -- every one of them silently identical.
+  */
+ static const char *amc_dma_why = "";
++/*
++ * And where. The reason string covers the DMA walk, but everything past it --
++ * the config block, the codec setup, the packet -- has a dozen ways out and
++ * naming each one is a dozen chances to mislabel one. The line number cannot
++ * be wrong, and the source is right here.
++ */
++static int amc_dma_line;
++#define AMC_GIVE_UP() do { amc_dma_line = __LINE__; goto done; } while (0)
+ 
+ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+ {
+@@ -388,6 +396,10 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+     g_autoptr(GByteArray) input = g_byte_array_new();
+     bool ok = false;
+ 
++    /* Cleared each time, so a reason always belongs to the failure it is printed with. */
++    amc_dma_why = "";
++    amc_dma_line = 0;
++
+     /* Bank 4 linked DMA: next, control (byte count in high half), source.
+      * Bound both descriptor walking and total input before touching memory. */
+     for (unsigned links = 0; head; links++) {
+@@ -440,12 +452,12 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+         if (!codec || !d->codec || !d->frame) {
+             amc_dma_why = !codec ? "this build of libavcodec has no decoder for that format"
+                                  : "the decoder could not be set up";
+-            goto done;
++            AMC_GIVE_UP();
+         }
+         uint8_t config[12];
+         if (address_space_read(&address_space_memory, s->buf_base + s->result_offset + AMC_PARAMS,
+             MEMTXATTRS_UNSPECIFIED, config, sizeof(config))) {
+-            goto done;
++            AMC_GIVE_UP();
+         }
+         d->capacity = amc_output_capacity(program);
+         /* ALAC aliases both client buffers to one hardware output region
+@@ -462,7 +474,7 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+             /* Each of 7E18's AAC programs takes one form of the block. */
+             if (index < 0 || (program == AMC_AAC && lduw_le_p(config) != 7) ||
+                 (program == AMC_HEAAC && lduw_le_p(config) != 0x1f)) {
+-                goto done;
++                AMC_GIVE_UP();
+             }
+             /* The HE-AAC program's rate is the core's; SBR doubles it. The
+              * raw FIL elements carry SBR side data. Any other program has
+@@ -472,7 +484,7 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+             unsigned config_size = program == AMC_HEAAC ? 7 : 5;
+             d->codec->extradata = av_mallocz(config_size + AV_INPUT_BUFFER_PADDING_SIZE);
+             if (!d->codec->extradata) {
+-                goto done;
++                AMC_GIVE_UP();
+             }
+             d->codec->extradata_size = config_size;
+             d->codec->extradata[0] = (2 << 3) | (frequency >> 1);
+@@ -488,7 +500,7 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+                     }
+                 }
+                 if (output_frequency == ARRAY_SIZE(amc_rates)) {
+-                    goto done;
++                    AMC_GIVE_UP();
+                 }
+                 /* 7E18 negotiates the core channel count even for HE-AAC v2
+                  * (mono in the captured PS stream). Explicit SBR on / PS off
+@@ -517,7 +529,7 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+                 lduw_le_p(config + 6) > 255 || lduw_le_p(config + 8) > 31 ||
+                 lduw_le_p(config + 10) > 255 ||
+                 (depth != 16 && depth != 20 && depth != 24 && depth != 32)) {
+-                goto done;
++                AMC_GIVE_UP();
+             }
+             /* The DE parameters carry depth and Rice coding settings. ALAC's
+              * first element identifies mono/stereo. Its rate is irrelevant to
+@@ -526,7 +538,7 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+              * I2S's independent codec clock determines playback speed. */
+             d->codec->extradata = av_mallocz(36 + AV_INPUT_BUFFER_PADDING_SIZE);
+             if (!d->codec->extradata) {
+-                goto done;
++                AMC_GIVE_UP();
+             }
+             uint8_t *cookie = d->codec->extradata;
+             d->codec->extradata_size = 36;
+@@ -541,11 +553,11 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+             stl_be_p(cookie + 32, 1);
+         } else {
+             if (lduw_le_p(config) != 1) {
+-                goto done;
++                AMC_GIVE_UP();
+             }
+         }
+         if (avcodec_open2(d->codec, codec, NULL) < 0) {
+-            goto done;
++            AMC_GIVE_UP();
+         }
+         d->codec_id = codec_id;
+         d->extra_size = d->codec->extradata_size;
+@@ -554,11 +566,11 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+     }
+     packet = av_packet_alloc();
+     if (!packet || av_new_packet(packet, input->len) < 0) {
+-        goto done;
++        AMC_GIVE_UP();
+     }
+     memcpy(packet->data, input->data, input->len);
+     if (avcodec_send_packet(d->codec, packet) < 0) {
+-        goto done;
++        AMC_GIVE_UP();
+     }
+     amc_replay_record(d, input->data, input->len);
+     d->input_pending = true;
+@@ -1348,14 +1360,20 @@ static void amc_decode_tick(void *opaque)
+             ((AMCDecoder *)s->decoder)->dma_pending = true;
+             amc_decode_drain(s);
+         } else {
+-            /* Said when the reason changes, not 283 times over. */
++            /* Said when the reason or the place changes, not 283 times over. The
++             * line matters on its own: every give-up site past the DMA walk
++             * shares one reason string, so comparing reasons alone would print
++             * the first and swallow every later move to a different site. */
+             static const char *told;
++            static int told_line = -1;
+             const char *why = amc_dma_why[0] ? amc_dma_why : "no reason recorded";
+ 
+-            if (told != why) {
++            if (told != why || told_line != amc_dma_line) {
+                 told = why;
+-                warn_report("AMC: DMA decode failed -- %s. Every sound the system plays goes "
+-                            "through this, so music is silent while it does.", why);
++                told_line = amc_dma_line;
++                warn_report("AMC: DMA decode failed -- %s (ipod_touch_amc.c:%d). Every sound the "
++                            "system plays goes through this, so music is silent while it does.",
++                            why, amc_dma_line);
+             }
+             amc_decode_fail(s);
+         }

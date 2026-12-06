@@ -269,7 +269,19 @@ final class Emulator: ObservableObject {
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) { qemu.button(button, false) }
     }
 
-    func quit() { qemu?.powerdown() }
+    func quit() { if let qemu { Self.shutDown(qemu) } }
+
+    /// qemu_ios_ui_shutdown where the library has it (1 = agent halt, 2 = gesture, 0 = guest not up), else the gesture.
+    private static func shutDown(_ qemu: QemuRuntime) {
+        if let shutdown = qemu.shutdown {
+            let how = shutdown()
+            LTMLog.note("Shutdown: " + (how == 1 ? "asked iOS to halt through the agent"
+                : how == 2 ? "agent not answering, used the power-off gesture" : "the guest was not up yet"))
+            if how == 0 { qemu.powerdown() }
+        } else {
+            qemu.powerdown()
+        }
+    }
 
     /// Ask iOS on the device to shut itself down, and wait until it says it has.
     ///
@@ -281,7 +293,10 @@ final class Emulator: ObservableObject {
         guard let qemu, state == .running else { return }
         state = .saving
         saveMessage = "Shutting the device down\u{2026}"
-        qemu.powerdown()
+        // As upstream's shutdown ladder: the agent's halt when the agent is alive, the power-off gesture only when
+        // it is not. The gesture alone is the path the emulator's own source calls broken on 3.1.3 (the shutdown
+        // never completes and the next boot finds the volume corrupt).
+        Self.shutDown(qemu)
         Task { [weak self] in
             let started = Date()
             while Date().timeIntervalSince(started) < 120 {
@@ -542,7 +557,9 @@ final class Emulator: ObservableObject {
         // Wi-Fi (Settings): the machine's own Wi-Fi card on QEMU's user network (slirp, in this process), the way the
         // Mac app's device reaches the internet, minus its web proxy. Off, the card isn't there at all.
         let defaults = UserDefaults.standard
-        let wifi = defaults.bool(forKey: "wifiNetwork")
+        // On unless turned off, as in the Mac app (Connect to the Internet defaults on). object(forKey:), not
+        // bool(forKey:): a key never set reads false from bool, and the setting's own default is never written.
+        let wifi = defaults.object(forKey: "wifiNetwork") as? Bool ?? true
         let netdev = wifi
             ? "user,id=wifi0" + (defaults.bool(forKey: "netRestricted") ? ",restrict=on" : "")
                 + (defaults.bool(forKey: "netLAN") ? "" : ",lan=off")
@@ -554,6 +571,8 @@ final class Emulator: ObservableObject {
             hardware: hardware, bootArgs: Self.bootArgs(), usbAddress: usbAddress, wifi: wifi,
             guestPackage: nil, serial: "file:" + LTMLog.serialURL.path, audio: ["-audio", "driver=none"], netdev: netdev,
             // Settings › Graphics: ANGLE draws ES 1.1 and ES 2.0 guests on Metal; off, the iPhone's own ES 1.1 GL.
+            // Cool mode (Settings): the panel's frame interrupt, and the digitizer's report rate, at 30 Hz.
+            refreshHz: defaults.bool(forKey: "coolMode") ? 30 : 60,
             angle: QemuRuntime.renderer == .angle)
         if QemuRuntime.renderer == .es3, let m = config.argv.firstIndex(of: "-M"), m + 1 < config.argv.count {
             config.argv[m + 1] += ",gl-renderer=es3"
@@ -566,11 +585,9 @@ final class Emulator: ObservableObject {
         if let i = config.argv.firstIndex(where: { $0.hasPrefix("usb-kbd") }), i > 0, config.argv[i - 1] == "-device" {
             config.argv.removeSubrange((i - 1)...i)
         }
-        // Cool mode (Settings): the panel's frame interrupt at 30 Hz (both LCD models' refresh-hz), so the guest's
-        // Core Animation draws, and the emulator reads back, half as many frames.
-        if defaults.bool(forKey: "coolMode") {
-            config.argv += ["-global", "ipodtouch.lcd.refresh-hz=30", "-global", "s5l8930.display.refresh-hz=30"]
-        }
+        // Cool mode used to be added here as "-global ipodtouch.lcd.refresh-hz=30", which QEMU splits at the first
+        // dot -- driver "ipodtouch", property "lcd.refresh-hz" -- so it never reached the panel. It is passed above as
+        // refreshHz now, which the shared boot code writes in the long form upstream uses (Board.refreshGlobals).
         // Debug port (Settings): QEMU's gdbstub for lldb/gdb from another machine on this network. It has no password,
         // so it is off unless asked for, and only for that boot.
         if defaults.bool(forKey: "debugPort") {

@@ -25,6 +25,19 @@ struct PreparedSong {
 enum MusicImport {
     static let extensions: Set<String> = ["mp3", "m4a", "wav", "aif", "aiff"]
 
+    /// `image` drawn onto opaque white in plain 8-bit device RGB: no alpha, no CMYK, no grayscale, no profile.
+    static func flattened(_ image: CGImage) -> CGImage? {
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(bounds)
+        context.draw(image, in: bounds)
+        return context.makeImage()
+    }
+
     /// Copies `source` into a work folder and reads its tags, length and cover.
     static func prepare(_ source: URL) async throws -> PreparedSong {
         let ext = source.pathExtension.lowercased()
@@ -84,8 +97,12 @@ enum MusicImport {
                 kCGImageSourceThumbnailMaxPixelSize: 640,
                 kCGImageSourceCreateThumbnailWithTransform: true,
             ]
+            // Redrawn into plain 8-bit RGB on white before encoding, as the Mac app does (MediaPhoto.writeBaselineJPEG):
+            // a cover straight out of a file can be CMYK, grayscale or carry a colour profile, and UIImage passes
+            // that through into a JPEG a 2009 decoder may choke on. Upright, opaque, non-progressive.
             if let thumb = CGImageSourceCreateThumbnailAtIndex(image, 0, options as CFDictionary),
-                let jpeg = UIImage(cgImage: thumb).jpegData(compressionQuality: 0.85)
+                let flat = flattened(thumb),
+                let jpeg = UIImage(cgImage: flat).jpegData(compressionQuality: 0.85)
             {
                 // UIImage writes a baseline JPEG, which is what the old library reads.
                 let url = directory.appendingPathComponent("artwork.jpg")
