@@ -15,6 +15,10 @@ import UIKit
 
 @MainActor
 final class DeviceControls: ObservableObject {
+    /// The live one, so the guest agent can say which app came to the front without a route through the views.
+    /// There is only ever one, created by the app's root view.
+    @MainActor static weak var shared: DeviceControls?
+
     /// Set once the emulator's library is loaded.
     var qemu: QemuRuntime?
 
@@ -46,6 +50,40 @@ final class DeviceControls: ObservableObject {
     /// orientation next changes or the user picks Upright: plenty of 2009 games draw sideways while telling UIKit
     /// they're portrait, and those need turning by hand and staying turned.
     private var manualTurns: Int?
+    /// The app in front, from the guest agent, and the turn the user last chose for each one.
+    ///
+    /// Turning by hand already worked; it just did not last. The turn is forgotten the moment the app closes, so
+    /// a game that draws sideways has to be turned again on every launch -- NFL Pro 2013 presents a 640x960
+    /// portrait drawable with its picture lying on its side inside it, which is what the real device does too
+    /// (iOS composites the rotated app into an upright framebuffer and you turn the phone). Nothing on the host
+    /// can see that: the agent's `orientation` knows SpringBoard's ABI on 3.1.3 alone, and the frame's shape says
+    /// portrait because it IS portrait. So rather than guess, remember what the person chose, per app, and put it
+    /// back when that app comes to the front again.
+    private var frontApp: String?
+    private static let turnsByApp = "turnsByApp"
+
+    /// Called by the guest agent when the frontmost app changes.
+    func frontAppChanged(to bundleID: String) {
+        guard bundleID != frontApp else { return }
+        frontApp = bundleID
+        let saved = (UserDefaults.standard.dictionary(forKey: Self.turnsByApp) as? [String: Int]) ?? [:]
+        guard let want = saved[bundleID], want != 0 else {
+            // Nothing remembered for this app: let the guest's own reports and the hold decide again.
+            manualTurns = nil
+            return
+        }
+        manualTurns = want
+        quarterTurns = want
+        LTMLog.note("turned the picture \(want) quarter turn(s) for \(bundleID), as you last set it")
+    }
+
+    /// Keeps the turn the user just chose against the app in front, so the next launch starts that way.
+    private func rememberTurn(_ turns: Int?) {
+        guard let app = frontApp, !app.isEmpty, app.lowercased() != "com.apple.springboard" else { return }
+        var saved = (UserDefaults.standard.dictionary(forKey: Self.turnsByApp) as? [String: Int]) ?? [:]
+        if let turns, turns != 0 { saved[app] = turns } else { saved.removeValue(forKey: app) }
+        UserDefaults.standard.set(saved, forKey: Self.turnsByApp)
+    }
     /// The last reading, waiting for a second identical one before it's acted on (an app launching reports a few
     /// orientations on its way to its own).
     private var pendingDegrees: Int?
@@ -443,6 +481,8 @@ final class DeviceControls: ObservableObject {
         let turns = Self.turns(forHeld: value)
         if value != 1 { manualTurns = turns } else { manualTurns = nil }
         quarterTurns = turns
+        // Whatever the person just chose is what this app should start at next time.
+        rememberTurn(manualTurns)
     }
 
     /// Sleep / Wake, for the overlay a sleeping screen shows.

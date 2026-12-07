@@ -74,7 +74,7 @@ enum Reports {
         // to be asked instead, and asking costs a round trip that the person is paying for.
         let known = ["viewMode", "appearance", "homeInterface", "autoCool", "smoothSound", "keepState", "passBattery", "reportCharger", "mirrorVibration", "passMotion",
                      "cellularModem", "enableUSB", "verboseBoot", "kernelConsole", "passLocation", "netRestricted", "netLAN", "codeCacheMB", "fastGL", "noPCREL", "installdOnThree", "glMemoryMB", "chargerFollowsPhone", "rect2d", "diag", "sharpPixels", "coolMode", "finishOffscreen",
-                     "wifiNetwork", "debugPort", "rawKeyboard", "microphone", "glRenderer", "glCapture", "pvrtcNative", "tiltSensitivity", "simulatesLocation", "sixSettings"]
+                     "wifiNetwork", "debugPort", "rawKeyboard", "microphone", "glRenderer", "glCapture", "pvrtcNative", "pvrtcHalf", "tiltSensitivity", "simulatesLocation", "sixSettings"]
         func show(_ key: String) -> String? { defaults.object(forKey: key).map { "\(key)=\($0)" } }
         // iOS keeps its own preferences in the same place; those are not ours and say nothing about a device.
         let theirs = ["Apple", "NS", "com.apple", "WebKit", "INNext", "AK", "PK", "MSV", "AddingEmojiKeybordHandled"]

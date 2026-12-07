@@ -544,6 +544,7 @@ final class GuestAgent: ObservableObject {
         frontmostSeen = name
         frontmostSince = Date()
         log("in front: \(name)")
+        await MainActor.run { DeviceControls.shared?.frontAppChanged(to: name) }
     }
 
     /// sync(2) in the guest: what it has written reaches its storage, so a kill now leaves a consistent disk.

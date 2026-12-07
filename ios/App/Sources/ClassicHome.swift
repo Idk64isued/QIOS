@@ -34,9 +34,12 @@ struct GraphicsCaptureRow: View {
 
 /// Settings \u{25B8} Keep Textures Compressed, likewise its own row. Experimental: see SettingsView for what it does
 /// and what it can cost.
+///
+/// The row carries the experimental one. "Smaller textures", which halves texture memory with nothing asked of the
+/// driver, is on by default and so is not worth one of the six slots.
 struct CompressedTexturesRow: View {
     @AppStorage("pvrtcNative") private var pvrtcNative = false
-    var body: some View { SixToggleRow(title: "Smaller Textures", isOn: $pvrtcNative) }
+    var body: some View { SixToggleRow(title: "Keep Compressed", isOn: $pvrtcNative) }
 }
 
 /// Settings \u{25B8} Animated Characters (OES_matrix_palette), its own row for the same reason as the two above.

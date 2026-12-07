@@ -405,9 +405,15 @@ final class DisplayUIView: UIView {
         qemu.touch(Int32(slot), phase, nx, ny)
     }
 
-    /// How many touch-downs have been described. There is a cap because this is a diagnostic, not a trace: a
-    /// minute of play is hundreds of taps and the log has a size budget.
-    private static var touchesSaid = 0
+    /// How many touch-downs have been described, per picture shape.
+    ///
+    /// The first version of this had one cap for the whole process, and the first app to be tapped spent all of
+    /// it: Office Jerk used 24 of 24 in its opening minute and Kitten Cat Simulator, the app the line was written
+    /// for, produced not one. Budget per shape instead -- the shape is what the line is about, and it changes
+    /// when the app does -- so every app that draws differently gets its own allowance.
+    private static var touchesSaid: [String: Int] = [:]
+    /// A hard stop across all shapes, so a session that rotates endlessly cannot fill the log.
+    private static var touchesSaidTotal = 0
     /// Clamped away from the edge, so a tap at the far edge of a letterboxed picture is visible as one.
     private static var touchesClamped = 0
 
@@ -424,8 +430,10 @@ final class DisplayUIView: UIView {
         // Worth counting separately: a run where every tap is clamped is a picture the view thinks is elsewhere.
         let outside = p.x < r.minX || p.x > r.maxX || p.y < r.minY || p.y > r.maxY
         if outside { Self.touchesClamped += 1 }
-        guard Self.touchesSaid < 24 else { return }
-        Self.touchesSaid += 1
+        let shape = "\(Int(imageSize.width))x\(Int(imageSize.height))t\(shownTurns)"
+        guard Self.touchesSaidTotal < 120, (Self.touchesSaid[shape] ?? 0) < 12 else { return }
+        Self.touchesSaid[shape, default: 0] += 1
+        Self.touchesSaidTotal += 1
         LTMLog.note(String(
             format: "touch: slot %d down at %.0f,%.0f in the view, %.0f,%.0f in the picture; "
                 + "turns %d, picture %.0fx%.0f shown at %.0f,%.0f size %.0fx%.0f; sent %.4f,%.4f%@",
@@ -459,8 +467,8 @@ final class DisplayUIView: UIView {
                 // finger landing here is ordinary -- but a slot held by a touch that ended and was never released
                 // would drop every touch from here on, and that is indistinguishable from the outside without
                 // this line.
-                if Self.touchesSaid < 24 {
-                    Self.touchesSaid += 1
+                if Self.touchesSaidTotal < 120 {
+                    Self.touchesSaidTotal += 1
                     LTMLog.note("touch: dropped -- both guest slots are already claimed"
                         + (slots.contains(where: { $0?.phase == .ended || $0?.phase == .cancelled })
                            ? ", and one of them is held by a touch that has already ended" : ""))

@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 7 Dec 2026 00:55:00 -0700
+Subject: [PATCH] ios: textures belong to the share group, not to the context
+ that uploaded them
+
+gles_pvrtc_native asks the context in front of it whether compressed
+PVRTC is safe, and that is the wrong unit. state->pvrtc IS group->pvrtc:
+textures live in the share group and every context in it can draw them.
+
+So an app with both kinds of context uploads a texture on its ES 3.0 one,
+where the answer is yes, and draws it on its ES 1.1 one, where compressed
+PVRTC comes out black with no GL error raised. That is the precise
+signature this whole question was added to prevent, and the per-context
+test cannot see it coming.
+
+Office Jerk is exactly this shape. From the 7 December report:
+
+  [gles-angle] context api=2 ... version=OpenGL ES 3.0 (ANGLE 2.1.1 ...)
+  [gles-angle] context api=1 ... version=OpenGL ES 1.1 (ANGLE 2.1.1 ...)
+  [gles-angle] context api=1 ... version=OpenGL ES 1.1 (ANGLE 2.1.1 ...)
+
+one ES 3.0 and two ES 1.1, one share group, one texture table. With the
+setting on, that app would have drawn its artwork black again -- in the
+build that had just fixed it.
+
+A group that has ever had an ES 1.1 context in it now keeps nothing
+compressed, whoever is asking. A group that never does is unaffected,
+which is every pure ES 2.0 game: Shadowgun, Infinity Blade, Subway
+Surfers, Kitten Cat Simulator.
+
+One hole is left and it is stated rather than papered over: a group that
+already holds compressed textures when an ES 1.1 context joins it cannot
+be rescued, because those uploads have happened. That case now says so in
+the log instead of drawing black silently. Nothing in any report so far
+does it -- apps create the contexts they want up front.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -702,6 +702,15 @@
+     GHashTable *glsl;           /* guest shader/program id -> host id */
+     uint32_t glsl_next;
+     GHashTable *uloc;           /* guest program id -> uniform location map */
++    /*
++     * Whether an emulated ES 1.1 context has ever been in this group, and whether anything in it was kept
++     * compressed. Textures belong to the GROUP, not to the context that uploaded them -- state->pvrtc IS
++     * group->pvrtc -- so an app with both kinds of context can upload a texture on its ES 3.0 one and draw it on
++     * its ES 1.1 one, where compressed PVRTC comes out black. gles_pvrtc_native asks the context in front of it
++     * and cannot see that coming. Office Jerk is exactly this shape: one api=2 context and two api=1.
++     */
++    bool had_es1;
++    bool kept_compressed;
+ } GLESGroup;
+ 
+ /* Guest framebuffer names a capture tracks the viewport of (names are small integers, handed out in order). */
+@@ -3318,6 +3327,27 @@
+      * So: the extension must be advertised, and ANGLE's ES 1.1 emulation is the one case still refused. Everything
+      * else, including ANGLE's ES 3.0 and the iPhone's own OpenGL ES, is free to take them.
+      */
++    /*
++     * A group that has ever had an emulated ES 1.1 context in it keeps nothing compressed, whichever context is
++     * asking now.
++     *
++     * The per-context test below is right about the context it is asked on and blind to every other context that
++     * can draw the same texture. Textures live in the share group, so an app with an ES 3.0 context and an ES 1.1
++     * context -- Office Jerk, one api=2 and two api=1 -- would upload compressed on the first and draw black on
++     * the second, with no GL error, which is the exact signature this whole question exists to prevent.
++     *
++     * Said once per group rather than per upload.
++     */
++    if (gh.group && gh.group->had_es1) {
++        static const GLESGroup *said;
++        if (said != gh.group) {
++            said = gh.group;
++            fprintf(stderr, "[gles-pvrtc] this app has an emulated ES 1.1 context, which cannot draw compressed "
++                    "PVRTC, and its textures are shared: decoding them for every context\n");
++        }
++        return false;
++    }
++
+     version = (const char *)glGetString(GL_VERSION);
+     if (!version) {
+         return false;
+@@ -6037,6 +6067,9 @@
+                             (size_t)size, (size_t)w * h * 4);
+                 }
+                 int64_t r = gles_texture_end(target, level, (GLESPVRTCLevel){ w, h, format });
++                if (!r && gh.group) {
++                    gh.group->kept_compressed = true;
++                }
+                 if (!r && target == GL_TEXTURE_2D) {
+                     /* Only 2D textures have a record; a cube face would otherwise mark whichever 2D texture
+                      * happens to be bound. */
+@@ -10725,6 +10758,17 @@
+         state->owner = gles_call_owner;
+         state->used = g_get_monotonic_time();
+         group->used = state->used;
++        if (state->api_version != 2) {
++            /* api 0 and 1 are both ES 1.1; only api 2 gets ANGLE's own ES 3.0 context. */
++            if (!group->had_es1 && group->kept_compressed) {
++                /* The ordering that this cannot save: compressed textures are already in the group. Said out
++                 * loud rather than silently drawn black, because it is the one hole left in the rule below. */
++                fprintf(stderr, "[gles-pvrtc] an ES 1.1 context joined a share group that already holds "
++                        "compressed textures; those may draw black. Turn \"Keep textures compressed\" off "
++                        "for this app.\n");
++            }
++            group->had_es1 = true;
++        }
+         state->group = group; group->refs++;
+         state->buffers = group->buffers;
+         state->surfaces = group->surfaces;

@@ -3,6 +3,74 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.6
+
+**One toggle was driving two completely different things, and the safe one went down with the risky one.**
+
+```swift
+let smaller = UserDefaults.standard.bool(forKey: "pvrtcNative")
+setenv("IT_GLES_PVRTC_NATIVE", smaller ? "1" : "0", 1)   // hand it over compressed: 1/8 the memory, trusts the driver
+setenv("IT_GLES_PVRTC_16BIT",  smaller ? "1" : "0", 1)   // unpack as always, keep it at 16bpp: 1/2, trusts nothing
+```
+
+The second one cannot go wrong. It unpacks the artwork exactly as before and stores the result at two bytes a pixel
+instead of four -- half the memory on every renderer, nothing the driver has to accept, and the only cost is mild
+banding. It was welded to the first one, which is the one that drew every game black in 10.4.1, so for three
+updates there was no way to have the saving without the gamble.
+
+**They are now two settings.** "Smaller textures" is the safe half and is **on by default**; "Keep textures
+compressed" is the experimental half and stays off. This matters immediately, because Kitten Cat Simulator does
+this:
+
+```
+[gles] GL memory is full and nothing could be let go: 5 context(s) from 3 process(es)
+[gles] GL objects hold 316 MiB; 4194304 bytes more would pass the 320 MiB cap: GL_OUT_OF_MEMORY
+```
+
+460 textures at 1024x1024, all PVRTC. 4194304 bytes is exactly one of them unpacked. At 16 bits a pixel that whole
+316 MiB is about 158 MiB and the cap is never reached.
+
+### Patch 0064: textures belong to the share group, not to the context that uploaded them
+
+Reviewing the compressed path before trusting it turned up a real hazard in it. `gles_pvrtc_native` asks the
+context in front of it, but `state->pvrtc` **is** `group->pvrtc` -- textures live in the share group and every
+context in it can draw them. So an app with both kinds of context uploads on its ES 3.0 one, where the answer is
+yes, and draws on its ES 1.1 one, where compressed PVRTC is black with no GL error.
+
+Office Jerk is exactly that shape -- one `api=2` and two `api=1`, one group -- so turning the setting on would have
+drawn it black again, in the build that had just fixed it. A group that has ever held an ES 1.1 context now keeps
+nothing compressed. Pure ES 2.0 games are unaffected. The one case that cannot be rescued -- an ES 1.1 context
+joining a group that already holds compressed textures -- now says so in the log rather than drawing black quietly.
+
+### Crunchy audio: the refill mark now follows the device
+
+iPhone OS 2 music decodes cleanly (one failure in a three-minute run) and still sounds broken, because the iPod
+touch 2G hands its audio over in lumps: roughly 300 ms buffered, then nothing, running dry once or twice every
+fifteen seconds with playback stretched to 86% to cover the gap. Refilling to the same fixed 200 ms each time walks
+straight into the next gap.
+
+Every dry spell now raises the refill mark by half, to a 600 ms ceiling, and every clean fifteen seconds lowers it
+back a tenth towards where it started. A device that keeps up never moves off the old value, because nothing runs
+dry on it. The log also now says **how fast the emulator is actually making sound against real time**, which is the
+number that separates "this device cannot make sound fast enough" from "it arrives in lumps" -- those look
+identical today and the fix for each is different.
+
+### A landscape game keeps the turn you gave it
+
+NFL Pro 2013 renders now, lying on its side. That is not a bug in the emulation: the real device does the same --
+iOS composites a rotated app into an upright framebuffer and you turn the phone. Nothing on the host can detect it
+either, because the frame says portrait and it **is** portrait, and the agent's `orientation` knows SpringBoard's
+ABI on 3.1.3 alone.
+
+So rather than guess: the turn you choose by hand is now remembered **per app** and put back when that app returns
+to the front. Turning by hand already worked; it just never lasted.
+
+### Fixed: the touch diagnostic spent its whole budget on the first app
+
+10.5's touch line had one cap of 24 for the entire process. Office Jerk used all 24 in its opening minute and
+Kitten Cat Simulator, the app the line was written for, produced none. The budget is now per picture shape, 12
+each, with a hard stop of 120 across the run.
+
 ## Halcyon 10.5
 
 **iPhone OS 2 music: found it. The AAC parameter block was never a different shape.**

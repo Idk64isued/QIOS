@@ -175,9 +175,24 @@ final class Emulator: ObservableObject {
             // with GL memory already full and this is the knob that tests whether the cap is the cause.
             let capMB = UserDefaults.standard.integer(forKey: "glMemoryMB")
             if capMB >= 64, capMB <= 4096 { setenv("IT_GLES_MAX_MB", String(capMB), 1) } else { unsetenv("IT_GLES_MAX_MB") }
-            let smaller = UserDefaults.standard.bool(forKey: "pvrtcNative")
-            setenv("IT_GLES_PVRTC_NATIVE", smaller ? "1" : "0", 1)
-            setenv("IT_GLES_PVRTC_16BIT", smaller ? "1" : "0", 1)
+            // Two different things, and until 10.6 one toggle drove both.
+            //
+            // PVRTC_16BIT unpacks the artwork exactly as always and then keeps it at two bytes a pixel instead of
+            // four. Half the memory, every renderer, nothing the driver has to agree to, mild banding. Safe, and
+            // on by default -- Kitten Cat Simulator uploads 460 textures at 1024x1024 and dies on the 320 MiB cap
+            // at 32 bits a pixel, where at 16 it fits with room to spare.
+            //
+            // PVRTC_NATIVE hands the artwork over still compressed: an eighth of the memory, and it trusts the
+            // driver to draw it as our unpacker would. When that goes wrong the artwork is simply black with no
+            // GL error, which is what 10.4.1 did to every game.
+            //
+            // Welding them together meant the safe half went down with the risky half, and there was no way to
+            // have the saving without the gamble.
+            setenv("IT_GLES_PVRTC_NATIVE",
+                   UserDefaults.standard.bool(forKey: "pvrtcNative") ? "1" : "0", 1)
+            setenv("IT_GLES_PVRTC_16BIT",
+                   UserDefaults.standard.object(forKey: "pvrtcHalf") == nil
+                       || UserDefaults.standard.bool(forKey: "pvrtcHalf") ? "1" : "0", 1)
             // Experimental: skeletal animation as ES 1.1 did it (OES_matrix_palette), blended on the CPU
             // because no graphics system this runs on has it. Off by default: the capability query answers "none"
             // while it is off, and Monopoly runs today precisely because it gets that answer and leaves skinning

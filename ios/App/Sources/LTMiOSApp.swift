@@ -1040,6 +1040,8 @@ struct EmulatorScreen: View {
         .onAppear {
             details = device.details
             modem.qemu = emulator.qemu
+            // So the guest agent can hand it the app that just came to the front (DeviceControls.frontAppChanged).
+            DeviceControls.shared = controls
             controls.hasGPS = details.board?.hasGPS ?? false
             // No receiver, but iOS 5 or later: the location goes in through iOS's own simulation (GuestLocation).
             controls.simulatesLocation = !controls.hasGPS

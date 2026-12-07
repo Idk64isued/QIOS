@@ -35,6 +35,21 @@ final class AudioPlayer: @unchecked Sendable {
 
     // The jitter buffer, in stereo frames.
     private let startFrames = 44100 * (UserDefaults.standard.bool(forKey: "smoothSound") ? 20 : 8) / 100   // before playing, or resuming after running dry
+    /// How much has to be buffered before playing resumes -- `startFrames`, but it grows when that is not enough.
+    ///
+    /// A fixed threshold assumes the gaps are all about the same size, and on a slow device they are not. The
+    /// iPod touch 2G runs at about a tenth of a million instructions a second and hands its audio over in lumps:
+    /// the 7 December log alternates between roughly 300 ms buffered and nothing at all, running dry once or
+    /// twice every fifteen seconds, with the pace control stretching playback to 86% to cover it. Each of those
+    /// is a swallowed moment of music, and refilling to the same 200 ms each time walks straight into the next
+    /// one.
+    ///
+    /// So let the device say how much it needs. Every dry spell raises the refill mark by half, up to 600 ms;
+    /// every clean fifteen seconds lowers it back a tenth towards where it started. A device that keeps up never
+    /// moves off `startFrames`, because nothing ever runs dry on it. The cost is latency, which for music is
+    /// nothing, and the alternative is the sound the person actually hears now.
+    private var refillFrames = 0
+    private var refillCeiling: Int { 44100 * 60 / 100 }
     private let targetFrames = 44100 * 25 / 100   // where the pace control keeps the buffer (smooth only)
     private let timePitch = AVAudioUnitTimePitch()
     private var rate: Float = 1
@@ -117,7 +132,8 @@ final class AudioPlayer: @unchecked Sendable {
 
     private func render(frames: Int, left: UnsafeMutablePointer<Float>?, right: UnsafeMutablePointer<Float>?) {
         os_unfair_lock_lock(lock)
-        if !playing, count / 2 >= startFrames { playing = true }
+        if refillFrames == 0 { refillFrames = startFrames }
+        if !playing, count / 2 >= refillFrames { playing = true }
         for i in 0..<frames {
             var l: Float
             var r: Float
@@ -135,6 +151,9 @@ final class AudioPlayer: @unchecked Sendable {
                 if playing {
                     playing = false
                     dryEvents += 1
+                    // Ask for more next time. Grows by half, so a device that is badly behind reaches the
+                    // ceiling in four dry spells rather than fifty.
+                    refillFrames = min(refillFrames + refillFrames / 2, refillCeiling)
                 }
                 gain = max(0, gain - gainStep)
                 l = lastLeft
@@ -210,9 +229,23 @@ final class AudioPlayer: @unchecked Sendable {
         let dry = dryEvents
         let ms = count / 2 * 1000 / 44100
         dryEvents = 0
+        // A clean quarter minute: ease the refill mark back towards where it started.
+        if dry == 0, refillFrames > startFrames {
+            refillFrames = max(startFrames, refillFrames - refillFrames / 10)
+        }
+        let refillMS = refillFrames * 1000 / 44100
+        let made = produced                 // under the lock: the audio thread writes it
         os_unfair_lock_unlock(lock)
         if dry > 0 || rate < 0.98 {
+            // `measured` is how fast the emulator is actually handing sound over, against real time. It decides
+            // which problem this is: below about 0.95 and the device simply cannot make sound fast enough, so no
+            // buffer saves it; near 1.0 with dry spells anyway means it arrives in lumps, which is what a deeper
+            // refill mark is for. Without it the two look identical in the log and the fix is a guess.
+            let rateMade = producedWindow.count >= 11
+                ? Float(made - producedWindow[0]) / (44100 * Float(producedWindow.count - 1) / 10)
+                : 0
             LTMLog.note("[audio] ran dry \(dry)x in 15 s, playing at \(Int(rate * 100))% speed, \(ms) ms buffered"
+                + String(format: ", emulator making sound at %.2fx real time, refilling at %d ms", rateMade, refillMS)
                 + (dry > 5 ? " \u{2014} the emulator is making sound slower than real time" : ""))
         }
     }

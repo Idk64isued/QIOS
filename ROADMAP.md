@@ -156,11 +156,21 @@ unimplemented, and falls over partway through a game. Update 92 answers the quer
 crash, but the extension itself is not implemented: the animated pieces need vertex skinning done host-side
 (weighted matrices applied to positions and normals before the draw).
 
-**Music on iPhone OS 2 — plays silently, both MP3 and AAC.** The playhead advances, lock and keyboard clicks are
-audible, and the host app reads `0 ms buffered` throughout. MP3 failing alongside AAC rules out the AAC parameter
-block (patch 0050), because that would spare MP3. Patch 0058 reports what the AMC was fed, what it decoded and
-what engine 0 moved, and to which of the two destinations -- which names the stage. iPhone OS 1 uses the same
-codec and the same library writer, so this answers both versions at once.
+**Music on iPhone OS 2 — working. Now a quality problem rather than a silence problem.** The AAC parameter block
+was form 7 with extra bits set (`0x0c17`) and the check was an equality test against 7, so nothing was ever
+decoded. Patch 0063 fixed it and the 7 December log shows real buffering for the first time — 378, 294, 305,
+317 ms, where every previous run said 0 — with one decode failure in a three-minute run.
+
+What is left is delivery. The iPod touch 2G hands audio over in lumps and runs dry once or twice every fifteen
+seconds, with the pace control stretching playback to 86% to cover it. 10.6 makes the refill mark follow the
+device and puts the producer's measured rate in the log, which is what separates "this device cannot make sound
+fast enough" from "it arrives in lumps". Those need different fixes and today they look identical.
+
+**Installed apps on iPhone OS 2 — answered: it is not the signature.** 10.5's launch probe asked the device to
+open a freshly installed app and watched the kernel: *no sign of the binary being executed, so SpringBoard did not
+get that far — the app list or LaunchServices is the place to look, not the signature.* The code-signing work was
+aimed at the wrong thing. Separately, there is no installd launchd job on 2.2.1 at all, so the AppSync insertion
+route does not exist on that version.
 
 **Speed — the dispatch loop is doing the work, and the reason is not yet measured.** 2.5 to 4.0 guest instructions
 per dispatched block across every app in every report (5.9 in a translated one), and 93.3% of returns to the loop
