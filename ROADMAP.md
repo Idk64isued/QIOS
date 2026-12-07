@@ -90,10 +90,20 @@ Three outcomes to look for next run: the marker is there and gets renamed; it is
 being lost some other way; or there is no job at all on that version, which would mean installd is started another
 way and needs a different route entirely.
 
-**Games that used to work and reportedly stopped — one named cause, fixed, unconfirmed.** Office Jerk is 320x480 on
-a 640x960 phone and makes two GL contexts; the second put the shared frame buffer surface back to the panel's size
-and every present after it went to the empty part. Patch 0056. Any app smaller than the panel that makes a second
-context had the same bug, so some of the others should come back with it. Worth re-testing the whole list.
+**Games that used to work and reportedly stopped — cause found, first repair withdrawn.** A second GL context puts
+the shared frame buffer surface back to the panel's size, and every present after it goes to the empty part. Office
+Jerk is 320x480 and Kitten Cat Simulator is 960x640; both go black that way, so the class is any app whose drawable
+is not the panel's size or orientation, not just small ones.
+
+Patch 0056 tried to fix it by remembering the declared size and was **reverted in 10.4.8**: it kept that size
+process-wide, and a drawable belongs to an app. One app setting 320x480 made every context built afterwards start
+there, and with one shared surface between apps the whole session thrashed -- Flick Kick went from drawing to 26
+black frames, Office Jerk lost its present targets entirely. It only appeared once several apps had run in one
+session, which is not how it was tested.
+
+The next attempt needs the size scoped to whatever owns it -- the share group, or the app -- and should not be
+written until 0055's claim line and a multi-app session say what the real lifetime is. Do not reach for a third
+guess here.
 
 **Flick Kick Field Goal (sif.KIKFG2011) — draws, with a white box over the lower half.** Its whole log section is
 clean: no refusals, no incomplete framebuffers, 63 textures, nothing flagged, 640x960 throughout so patch 0056 does
@@ -129,6 +139,20 @@ game; Here & Now calls `glCurrentPaletteMatrixOES`, `glMatrixIndexPointerOES` an
 unimplemented, and falls over partway through a game. Update 92 answers the query honestly, which may get past the
 crash, but the extension itself is not implemented: the animated pieces need vertex skinning done host-side
 (weighted matrices applied to positions and normals before the draw).
+
+**Music on iPhone OS 2 — plays silently, both MP3 and AAC.** The playhead advances, lock and keyboard clicks are
+audible, and the host app reads `0 ms buffered` throughout. MP3 failing alongside AAC rules out the AAC parameter
+block (patch 0050), because that would spare MP3. Patch 0058 reports what the AMC was fed, what it decoded and
+what engine 0 moved, and to which of the two destinations -- which names the stage. iPhone OS 1 uses the same
+codec and the same library writer, so this answers both versions at once.
+
+**Speed — the dispatch loop is doing the work, and the reason is not yet measured.** 2.5 to 4.0 guest instructions
+per dispatched block across every app in every report (5.9 in a translated one), and 93.3% of returns to the loop
+have nothing to chain from. Wipeout 2 runs 1.6 Minsn/s at 650,000 blocks a second for 2-7 fps; Minecraft PE runs
+0.8-1.2 for 44. Patch 0057 adds the one measurement that was missing -- whether a branch could be given a chainable
+exit at all, and if not, whether it was CF_NO_GOTO_TB or a branch leaving its block's page. Until that line exists,
+do not change anything here: the `NORETURN 81%` figure that looked like the answer counts gen_goto_tb's healthy
+path and its unhealthy one as the same thing.
 
 ## Experimental, and why
 

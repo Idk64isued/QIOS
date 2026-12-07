@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 15:50:00 -0700
+Subject: [PATCH] ios: say what the AMC moved, not only when it gives up
+
+Music on iPhone OS 2 plays with the playhead advancing and no sound,
+for MP3 and for AAC alike, while lock and keyboard clicks are audible.
+The host app's own line reads "0 ms buffered" the whole time: the guest
+believes it is playing and nothing reaches the speaker.
+
+That run produced no [amc] line at all. The only one there fires when
+the decoder gives up, and it did not give up -- so the log is empty in
+exactly the case that matters, and three stages sit between those two
+facts with nothing to tell them apart: compressed frames arriving, the
+decoder turning them into PCM, and engine 0 moving that PCM out.
+
+MP3 being silent too is what makes this worth measuring rather than
+guessing. A parameter-block fault would take AAC and leave MP3 alone;
+both failing points at something common to every program, and the
+common things are the three stages above.
+
+So: a line the first time the driver feeds the decoder anything, and a
+running count of what engine 0 has moved -- to the local port the host
+reads, or back into guest memory for the driver to carry onward --
+beside the PCM the decoder has produced. Where the bytes stop names
+the stage:
+
+  nothing fed            the driver is not reaching us
+  fed, no PCM            the decoder
+  PCM, nothing moved     the transfer
+  moved, still silent    the AMC did its job and the loss is past it,
+                         in I2S or the host's tap
+
+The destination matters as much as the count: if every transfer goes
+to one of the two while something waits on the other, that is the bug
+and nothing says so today.
+
+Said on the 1st transfer and then every power of two, so a track costs
+about a dozen lines however long it runs.
+
+Measurement only: no behaviour changes.
+
+---
+diff --git a/hw/arm/ipod_touch_amc.c b/hw/arm/ipod_touch_amc.c
+index 4eed2ea..6c47b9e 100644
+--- a/hw/arm/ipod_touch_amc.c
++++ b/hw/arm/ipod_touch_amc.c
+@@ -382,6 +382,9 @@ static void amc_decode_fail(IPodTouchAMCState *s)
+ static const char *amc_dma_why = "";
+ /* Room for a reason that has to carry numbers with it. */
+ static char amc_dma_detail[160];
++/* What the AMC moved; the comment above amc_xfer_run says why these exist. */
++static uint64_t amc_pcm_bytes, amc_xfers_done, amc_to_port, amc_to_memory;
++static bool amc_fed;
+ /*
+  * And where. The reason string covers the DMA walk, but everything past it --
+  * the config block, the codec setup, the packet -- has a dozen ways out and
+@@ -401,6 +404,12 @@ static bool amc_decode_dma(IPodTouchAMCState *s, uint32_t head)
+     /* Cleared each time, so a reason always belongs to the failure it is printed with. */
+     amc_dma_why = "";
+     amc_dma_line = 0;
++    /* Once, the first time the driver hands us anything. Without it, "the driver never fed the AMC" and "the AMC
++     * was fed and produced nothing" are both an empty log. */
++    if (!amc_fed) {
++        amc_fed = true;
++        fprintf(stderr, "[amc] the driver is feeding compressed audio to the decoder\n");
++    }
+ 
+     /* Bank 4 linked DMA: next, control (byte count in high half), source.
+      * Bound both descriptor walking and total input before touching memory. */
+@@ -645,6 +654,7 @@ static void amc_decode_drain(IPodTouchAMCState *s)
+         }
+         g_queue_push_tail(&d->output_sizes,
+             GUINT_TO_POINTER(frame->nb_samples * channels * 2));
++        amc_pcm_bytes += (uint64_t)frame->nb_samples * channels * 2;
+         av_frame_unref(frame);
+     }
+     if (err == AVERROR(EAGAIN)) {
+@@ -655,6 +665,25 @@ static void amc_decode_drain(IPodTouchAMCState *s)
+     }
+ }
+ 
++/*
++ * What the AMC actually moved, which until now it only said when it gave up.
++ *
++ * Music on iPhone OS 2 plays with the playhead advancing and no sound, and the host app's own line reads
++ * "0 ms buffered" throughout -- so the guest believes it is playing and nothing reaches the speaker. Between those
++ * two facts sit three stages that the log cannot tell apart: compressed frames arriving, the decoder turning them
++ * into PCM, and engine 0 moving that PCM out. A run like that produces no [amc] line at all, because the only one
++ * there is fires when the decoder gives up, and it did not.
++ *
++ * Where the bytes stop names the stage. Nothing in: the driver is not feeding us. In but no PCM: the decoder.
++ * PCM but nothing moved out: the transfer. Moved out and still silent: the AMC did its job and the loss is past
++ * it, in I2S or the host's tap -- and that last one is a different repair entirely.
++ *
++ * The destination matters as much as the count. A transfer either goes to the local port, which the host reads,
++ * or back into guest memory for the driver to carry onward, and if everything is going to one while something is
++ * waiting on the other, that is the whole bug and nothing says so today.
++ *
++ * Said on the 1st transfer and then every power of two, so a track costs about a dozen lines however long it is.
++ */
+ /* Engine 0's oldest transfer job moves the frame just published. */
+ static void amc_xfer_run(IPodTouchAMCState *s)
+ {
+@@ -674,6 +703,17 @@ static void amc_xfer_run(IPodTouchAMCState *s)
+                             MEMTXATTRS_UNSPECIFIED, pcm, n);
+     }
+     AMCT("engine 0: %u bytes %05x -> %05x", n, from, to);
++    if (to == AMC_PORT_LOCAL_21) {
++        amc_to_port += n;
++    } else {
++        amc_to_memory += n;
++    }
++    amc_xfers_done++;
++    if (!(amc_xfers_done & (amc_xfers_done - 1))) {     /* 1, 2, 4, 8, ... */
++        fprintf(stderr, "[amc] moved %" PRIu64 " transfer(s): %" PRIu64 " bytes to the port the host reads, "
++                "%" PRIu64 " back into guest memory; the decoder has produced %" PRIu64 " bytes of PCM\n",
++                amc_xfers_done, amc_to_port, amc_to_memory, amc_pcm_bytes);
++    }
+     memmove(s->xfer, s->xfer + 3, sizeof(s->xfer) - 3 * sizeof(s->xfer[0]));
+     s->xfers--;
+ }
+-- 
+2.43.0

@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 15:35:00 -0700
+Subject: [PATCH] ios: say whether a block can be chained at all, because
+ NORETURN does not
+
+Every app in every report runs 2.5 to 4.0 guest instructions per
+dispatched block, against 5.9 in a translated one, and comes back to
+the dispatch loop with nothing to chain from 93.3% of the time:
+
+  1.04 Minsn/s  349406 blk/s (3.0 insn/blk)
+  blocks ended: translator 99.7%  code buffer full 0.0%  insn budget 0.3%  page edge 0.0%
+  the translator ended them with: NORETURN 81% JUMP 19%
+  back in the loop: chained 3.6%  slot already taken 0.0%  block spans two pages 3.0%  nothing to chain from 93.3%
+
+Wipeout 2 runs 1.6 Minsn/s at 650,000 blocks a second and gets 2-7
+frames; Minecraft PE runs 0.8-1.2 and gets 44. The dispatch loop is
+doing the work.
+
+"NORETURN 81%" reads like four blocks in five ending in something that
+cannot be chained. It is not. gen_goto_tb sets DISAS_NORETURN on both
+of its paths -- the one that emits a patchable goto_tb slot, and the
+one where translator_use_goto_tb refuses and it falls back to
+gen_goto_ptr. The healthy ending and the unhealthy one were being
+counted as the same thing, three lines above a number saying something
+was badly wrong, so that line has been answering a question nobody
+asked while the real one went unmeasured.
+
+So count the decision itself: how many branches got a chainable exit,
+and when they did not, whether it was CF_NO_GOTO_TB or a branch
+leaving the page the block started in -- which system emulation cannot
+chain across, because the mapping for the other page can change under
+it.
+
+Read with the line above it. "Nothing to chain from" high and "left by
+goto_tb" high means the slots exist and something downstream is losing
+them. Both low means the branches themselves cannot chain, and the
+reason is named. Those are different problems with different fixes,
+and nothing in the log could tell them apart.
+
+Measurement only: no behaviour changes.
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 2240460..1986db0 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -515,6 +515,22 @@ uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
+  * entirely what, if anything, can be done about it.
+  */
+ uint64_t it_acct_chain[4];
++/*
++ * Whether a block could be given a chainable exit, and when not, why.
++ *
++ * [0] goto_tb: the exit is a patchable slot, so the block that lands here can be jumped to directly next time.
++ * [1] refused because the translation carries CF_NO_GOTO_TB.
++ * [2] refused because the branch leaves the page the block started in, which system emulation cannot chain
++ *     across: the mapping for the other page can change under it.
++ *
++ * Without this the log could not tell a block that chains from one that does not. "The translator ended them
++ * with: NORETURN 81%" reads like four blocks in five ending in something unchainable, and it is not: gen_goto_tb
++ * sets DISAS_NORETURN on BOTH paths, the one that emits a patchable goto_tb and the one that gives up and calls
++ * gen_goto_ptr. So the one healthy ending and the one unhealthy ending were counted as the same thing, while
++ * "nothing to chain from 93.3%" sat three lines above saying something was badly wrong. This is the number that
++ * decides between them.
++ */
++uint64_t it_acct_gototb[3];
+ /* The budget a block was given, and how many were given one, for its mean. */
+ uint64_t it_acct_budget_sum, it_acct_budget_n;
+ /* Which interrupt was delivered, by CPU_INTERRUPT_* bit. */
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index 2471189..2adb5be 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -119,6 +119,7 @@ extern uint64_t it_acct_insns, it_acct_blocks, it_acct_irqs, it_acct_exits;
+ extern uint64_t it_acct_lookups, it_acct_jc_misses, it_acct_jc_empty, it_acct_jc_other_pc;
+ extern uint64_t it_acct_flagbit[3][32];
+ extern uint64_t it_acct_pcrel_invals, it_acct_jc_flushes;
++extern uint64_t it_acct_gototb[3];
+ extern uint64_t it_acct_tb_end[4];
+ extern uint64_t it_acct_budget_sum, it_acct_budget_n;
+ extern uint64_t it_acct_irqbit[32];
+@@ -173,6 +174,9 @@ static const char *acct_isjmp_name(int v)
+     switch (v) {
+     case 0: return "NEXT";
+     case 1: return "TOO_MANY";
++    /* Both halves of gen_goto_tb end here -- the one that emits a patchable slot and the one that gives up --
++     * so this bucket says a block ended in a branch and nothing about whether that branch can chain. The
++     * "block exits" line below separates them. */
+     case 2: return "NORETURN";
+     case 3: return "JUMP";            /* DISAS_TARGET_0: pc changed dynamically */
+     case 4: return "UPDATE_EXIT";
+@@ -314,6 +318,22 @@ static void mttcg_acct_dump(int64_t now)
+                     100.0 * it_acct_chain[2] / back, 100.0 * it_acct_chain[3] / back);
+         }
+     }
++    /*
++     * And whether a chainable exit could be built at all, which is the half of that the line above cannot show.
++     * Read the two together: "nothing to chain from" high with "left by goto_tb" high means the slots exist and
++     * something else is losing them; both low means the branches themselves cannot be chained, and the reason is
++     * named here.
++     */
++    {
++        uint64_t g = it_acct_gototb[0] + it_acct_gototb[1] + it_acct_gototb[2];
++
++        if (g) {
++            fprintf(stderr, "[acct]   block exits: left by goto_tb %.1f%%  refused: no-goto-tb %.1f%%  "
++                    "branch leaves the page %.1f%%  (%" PRIu64 " branches)\n",
++                    100.0 * it_acct_gototb[0] / g, 100.0 * it_acct_gototb[1] / g,
++                    100.0 * it_acct_gototb[2] / g, g);
++        }
++    }
+     for (int b = 0; b < 32; b++) {
+         if (it_acct_irqbit[b]) {
+             fprintf(stderr, "[acct]   interrupt %s (bit %d) x%" PRIu64 "\n",
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index dfc9f82..fe00821 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -108,24 +108,37 @@ bool translator_is_same_page(const DisasContextBase *db, vaddr addr)
+     return ((addr ^ db->pc_first) & TARGET_PAGE_MASK) == 0;
+ }
+ 
++/* The vCPU accounting (accel/tcg/cpu-exec.c): why a block stopped translating, and whether it can be chained. */
++extern bool it_acct_on;
++extern uint64_t it_acct_tb_end[4];
++extern uint64_t it_acct_isjmp[16];
++extern uint64_t it_acct_budget_sum, it_acct_budget_n;
++extern uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
++extern uint64_t it_acct_gototb[3];
++
+ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
+ {
+     /* Suppress goto_tb if requested. */
+     if (tb_cflags(db->tb) & CF_NO_GOTO_TB) {
++        if (unlikely(it_acct_on)) {
++            it_acct_gototb[1]++;
++        }
+         return false;
+     }
+ 
+     /* Check for the dest on the same page as the start of the TB.  */
+-    return translator_is_same_page(db, dest);
++    if (translator_is_same_page(db, dest)) {
++        if (unlikely(it_acct_on)) {
++            it_acct_gototb[0]++;
++        }
++        return true;
++    }
++    if (unlikely(it_acct_on)) {
++        it_acct_gototb[2]++;
++    }
++    return false;
+ }
+ 
+-/* The vCPU accounting (accel/tcg/cpu-exec.c): why a block stopped translating. */
+-extern bool it_acct_on;
+-extern uint64_t it_acct_tb_end[4];
+-extern uint64_t it_acct_isjmp[16];
+-extern uint64_t it_acct_budget_sum, it_acct_budget_n;
+-extern uint64_t it_acct_xlat_insns, it_acct_xlat_blocks;
+-
+ 
+ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+                      vaddr pc, void *host_pc, const TranslatorOps *ops,
+-- 
+2.43.0

@@ -293,10 +293,26 @@ final class DeviceControls: ObservableObject {
     /// out and it stops -- the same way the battery indicator has always followed this phone's charge. The
     /// switch underneath is a virtual cable for when there is no real one, or when a device should think it is
     /// charging while this phone is not.
+    /// The last state this phone actually reported, so an answer of "unknown" keeps it rather than contradicting it.
+    private var lastKnownCharging: Bool?
+
     private var chargerWanted: Bool {
         guard chargerFollowsPhone else { return reportCharger }
-        let state = UIDevice.current.batteryState
-        return state == .charging || state == .full
+        // `.unknown` is iOS saying it does not know yet, not this phone saying the cable is out -- and it answers
+        // that whenever monitoring has just been switched on and at moments while the app is not frontmost. Read as
+        // "unplugged" it made the cable appear and disappear on a phone that had been charging the whole time: the
+        // grant flipped, the port was replugged to make the guest read it, and a second later it flipped back.
+        // Keeping the last thing this phone actually said leaves the guest alone until something really changes.
+        switch UIDevice.current.batteryState {
+        case .charging, .full:
+            lastKnownCharging = true
+            return true
+        case .unplugged:
+            lastKnownCharging = false
+            return false
+        default:
+            return lastKnownCharging ?? reportCharger
+        }
     }
 
     func applyPowerState() {
@@ -317,10 +333,23 @@ final class DeviceControls: ObservableObject {
         if !unsupported.contains("charger"), let charger = qemu?.usbCharger {
             if !charger(wanted) {
                 if believable { unsupported.insert("charger") }
-            } else if believable, let applied = grantApplied, applied != wanted,
+            } else if believable, grantApplied != wanted, grantApplied != nil || wanted,
                       let connect = qemu?.usbConnection, !unsupported.contains("usb") {
+                // `grantApplied` is nil until the guest has booted, so this fires once on the first grant after
+                // boot as well as on every later change. That first one is the whole bug: the port enumerates
+                // during boot, long before `hasBooted`, so the guest read whatever the grant was then and nothing
+                // ever made it look again. Which is why a charger only ever appeared if the setting was switched
+                // off and on afterwards -- the only thing that produced a change, and so the only thing that
+                // produced a replug. The comment above this code has said so since it was written; the code kept
+                // waiting for a change that the first grant, by definition, is not.
+                //
+                // The first one only replugs when a charger is actually wanted. Pulling the cable cuts the USB
+                // bridge and lockdown with it, and parks the iPod touch 2G's whole USB stack, so it is not worth
+                // doing to tell a guest that there is no charger -- which is what it already believes.
                 _ = connect(false)
                 _ = connect(true)
+                LTMLog.note("Charger: replugged the cable so the device reads the grant"
+                    + (grantApplied == nil ? " (first one since it booted)" : ""))
             }
             if believable { grantApplied = wanted }
         }

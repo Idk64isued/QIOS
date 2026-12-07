@@ -3,6 +3,110 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.4.8
+
+**Patch 0056 is withdrawn. It broke every game, including ones that had been working.**
+
+It was not PVRTC. Patch 0049 was already in build 107, which was the build Minecraft ran at 57 fps on. The only
+graphics change between that build and the broken one is **0056, from 10.4.6** -- the frame buffer sizing fix.
+
+What it did wrong: it remembered the drawable size the guest declared in a **process-wide** static, and a drawable
+size belongs to an **app**, not a process. One app setting 320x480 meant every context built after it -- in
+SpringBoard, in the next game, anywhere -- started at 320x480 until that app's own CoreAnimation call corrected it.
+With one shared surface between them, the result was thrash:
+
+```
+frame buffer 320x480, from the guest's drawable
+frame buffer 960x640 -> 320x480: rebuilding its IOSurface
+frame buffer 320x480 -> 640x960: rebuilding its IOSurface
+```
+
+The damage, from one session that ran seven apps:
+
+| | before 0056 | after |
+|---|---|---|
+| Flick Kick Field Goal | drew, with a white box | **26 black frames, nothing drawn** |
+| Office Jerk | presented to the wrong size | **no present targets at all** |
+| Kitten Cat Simulator | black after the second context | still black, now thrashing three sizes |
+| NFL Pro 2013 | black, drawing into an incomplete buffer | 27 black, 27 intervals with no draws |
+
+The diagnosis behind 0056 still stands -- a second context did put the shared surface back to the panel's size, and
+that is a real bug with Office Jerk and Kitten Cat as evidence. The repair was wrong, and wrong in a way that only
+showed up once several apps had run in one session, which is not how it was tested. Reverted rather than patched:
+the build goes back to what build 107 did, and the next attempt waits on the measurements in 0055 and 0057 rather
+than on another guess.
+
+**Kept from 10.4.6 and 10.4.7**: patch 0055 (the drawable-claim and palette lines) and the iPhone OS 2 installd
+work, neither of which touches rendering.
+
+## Halcyon 10.4.8 — also
+
+**The charger: two bugs, one for each half of "works every leap year, and sometimes there are phantom cables"**
+
+- **It almost never took effect, because the one replug that would have made the guest read it never happened on the
+  first try.** The grant is read when the USB port enumerates, which is during boot -- long before the app considers
+  the machine up. After that only a *change* of grant caused a replug, and the first grant after boot is not a
+  change: `grantApplied` is nil, and `let applied = grantApplied, applied != wanted` is false when there is no
+  `applied` yet. So the guest read whatever the grant was mid-boot and was never made to look again. The only thing
+  that ever produced a change was switching the setting off and on by hand, which is exactly the workaround the
+  comment above that code has described since it was written. It fires on the first grant now as well as on every
+  change -- and only when a charger is actually wanted, because pulling the cable cuts the USB bridge and lockdown
+  with it, and there is nothing to tell a guest that already believes there is no charger.
+- **The phantom cables were `.unknown` being read as "unplugged".** `UIDevice.batteryState` answers `.unknown`
+  whenever monitoring has just been switched on and at moments while the app is not frontmost, and the test was
+  `state == .charging || state == .full` -- so an answer of "I don't know yet" meant the cable came out. The grant
+  flipped, the port was replugged so the guest would read the change, and a second later the real state arrived and
+  it all happened again in reverse. On a phone that had been plugged in the whole time. The last state this phone
+  actually reported is kept now, and "unknown" leaves the guest alone.
+- Both replugs are said out loud in the log, which nothing recorded before.
+
+**Music on iPhone OS 2: the log is empty in exactly the case that matters**
+
+MP3 and AAC are both silent, the playhead advances the whole time, and lock and keyboard clicks are audible. The
+host app's own line reads `0 ms buffered` throughout -- the guest believes it is playing and nothing reaches the
+speaker.
+
+- **MP3 failing too kills the theory this was built on.** A fault in the AAC parameter block would take AAC and
+  leave MP3 alone. Both failing points at something common to every program the AMC runs, and patch 0050's line
+  may never fire at all.
+- That run produced **no `[amc]` line of any kind**, because the only one there fires when the decoder gives up,
+  and it did not. Three stages sit between "playing" and "silent" with nothing to tell them apart: compressed
+  frames arriving, the decoder turning them into PCM, and engine 0 moving that PCM out.
+- **Patch 0058** says it: one line the first time the driver feeds the decoder anything, then a running count of
+  what engine 0 has moved -- to the local port the host reads, or back into guest memory for the driver to carry
+  onward -- beside the PCM the decoder has produced. Nothing fed, the driver is not reaching us; fed with no PCM,
+  the decoder; PCM but nothing moved, the transfer; moved and still silent, the AMC did its job and the loss is
+  past it, in I2S or the host's tap. **The destination matters as much as the count**: if every transfer goes to
+  one of the two routes while something waits on the other, that is the whole bug and nothing says so today.
+- Said on the 1st transfer and then every power of two, so a track costs about a dozen lines however long it runs.
+  Measurement only -- no behaviour changes.
+
+**A line in our own accounting has been answering the wrong question**
+
+Every app in every report runs **2.5 to 4.0 guest instructions per dispatched block**, against 5.9 in a translated
+one, and returns to the dispatch loop with **nothing to chain from 93.3%** of the time. Wipeout 2 runs *more*
+instructions a second than Minecraft PE -- 1.6 million against 0.8-1.2 -- and gets 2-7 frames where Minecraft gets
+44. The dispatch loop is doing the work.
+
+- The line that should explain it reads `the translator ended them with: NORETURN 81% JUMP 19%`, which looks like
+  four blocks in five ending in something unchainable. **It is not.** `gen_goto_tb` sets `DISAS_NORETURN` on *both*
+  of its paths -- the one that emits a patchable `goto_tb` slot and the one where `translator_use_goto_tb` refuses
+  and it falls back to `gen_goto_ptr`. The healthy ending and the unhealthy one were counted as the same thing,
+  three lines above a number saying something was badly wrong.
+- **Patch 0057** counts the decision itself: how many branches got a chainable exit, and when they did not, whether
+  it was `CF_NO_GOTO_TB` or a branch leaving the page its block started in -- which system emulation cannot chain
+  across, because the mapping for the other page can change under it.
+- Read with the line above it: "nothing to chain from" high *and* "left by goto_tb" high means the slots exist and
+  something downstream is losing them; both low means the branches themselves cannot chain. Different problems,
+  different fixes, and nothing in the log could tell them apart. Measurement only -- no behaviour changes.
+
+**Corrected**
+- 10.4.6 called patch 0056 a fix for "apps smaller than the panel". It is wider than that: **any app whose drawable
+  is not the panel's size *or orientation*** -- which is every landscape game on a portrait panel. Kitten Cat
+  Simulator turns out to be a second case, found in the logs after the patch was written: 640x960 to 960x640 on its
+  first context, back to 640x960 on its second, and `NO DRAWS` with `drawable mean rgb = 0,0,0` for the rest of the
+  session while it made nineteen thousand GL calls a window. Same mechanism as Office Jerk, opposite direction.
+
 ## Halcyon 10.4.7
 
 **iPhone OS 2 reached installd for the first time**
