@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 21:05:00 -0700
+Subject: [PATCH] ios: one surface, one context; the rest present by readback
+
+Patch 0060 stopped a second context from REBUILDING the shared IOSurface.
+Office Jerk is still black, because it does not need to rebuild it to
+take it. Its own comment said so all along:
+
+    /* Already made at this size (one frame buffer per process, like
+     * EAGL's): behind whichever texture is bound now. */
+    eglReleaseTexImage(angle_display, angle_surf_pbuffer, EGL_BACK_BUFFER);
+    return eglBindTexImage(angle_display, angle_surf_pbuffer, EGL_BACK_BUFFER);
+
+eglBindTexImage binds one pbuffer to one texture, process-wide, and that
+eglReleaseTexImage is not scoped to a context: it takes the pbuffer off
+whatever texture was holding it. "Behind whichever texture is bound now"
+is exactly right with one context and is a theft with two.
+
+The log after 0060 is the same bug one step further in. No rebuild now --
+the second context adopts 320x480, as asked -- and the colour attachment
+still goes:
+
+  [gles-angle] frame buffer 640x960 -> 320x480: rebuilding its IOSurface
+  [gles-angle] frame buffer on an IOSurface (320x480, 1280 bytes a row)
+  [gles] present target -> base=0x08ba1000 320x480 (change #1 at frame 0)
+  [gles] offscreen fb 1 after 2 draws -> mean rgba 121,117,101,255
+  [gles] this context takes the frame buffer that is already here (320x480)
+  [gles] host GL up: ... present by IOSurface          <- its bind SUCCEEDED
+  [gles] REFUSED glerror:10:0x506
+  [gles] DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741825, status 0x8cd6)
+  [gles]   an attachment call did reach the host: the attachment itself failed
+
+"present by IOSurface" for the second context is the theft in one line,
+and the first context is incomplete four lines later.
+
+So the surface now has an owner. A context asking for the size the owner
+already has gains nothing by taking it and costs the owner everything, so
+it is refused and presents by readback -- correct, and slower only for
+the apps that do this. A DIFFERENT size still rebuilds, whoever asks:
+that is the one case where the asking context knows something the owner
+does not, the drawable really has changed, and it is how each new app
+takes the surface over from the one before it. Destroying the owning
+context hands the surface on, so a finished app does not leave every
+later one on readback.
+
+Measured on the 6 December 20:37 report, seven apps in one session: the
+only app with two same-size contexts is Office Jerk, and it is the only
+app with an incomplete framebuffer. Angry Birds, Kitten Cat Simulator,
+SimCity Deluxe, Flick Kick, Subway Surfers and Minecraft all resize
+rather than share, and so are untouched by this.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/gles-host-angle.c.inc
++++ b/hw/arm/gles-host-angle.c.inc
+@@ -206,11 +206,24 @@
+     angle_current = c;
+     return 0;
+ }
++/*
++ * The context whose texture the pbuffer is bound behind.
++ *
++ * eglBindTexImage binds one pbuffer to one texture, process-wide: gles_angle_iosurface_bind's release-then-bind
++ * takes it off whatever texture held it before, which is what its own comment means by "behind whichever texture
++ * is bound now". With one context that is exactly right. With two it is a theft, and the context robbed is left
++ * holding a colour attachment with no image -- GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT, which it never recovers
++ * from.
++ */
++static CGLContextObj angle_surf_owner;
+ static CGLContextObj CGLRetainContext(CGLContextObj c) { c->refs++; return c; }
+ static void CGLReleaseContext(CGLContextObj c)
+ {
+     if (--c->refs) return;
+     if (angle_current == c) CGLSetCurrentContext(NULL);
++    /* The surface outlives its context, so hand it on: without this the first app's context would keep the
++     * claim after it was freed and every app after it would present by readback for the life of the process. */
++    if (angle_surf_owner == c) angle_surf_owner = NULL;
+     eglDestroyContext(angle_display, c->context);
+     eglDestroySurface(angle_display, c->surface);
+     g_hash_table_unref(c->rect_size);
+@@ -270,10 +283,34 @@
+ {
+     if (angle_display == EGL_NO_DISPLAY) return false;
+     if (angle_surf_pbuffer != EGL_NO_SURFACE && w == angle_surf_w && h == angle_surf_h) {
+-        /* Already made at this size (one frame buffer per process, like EAGL's): behind whichever texture is
+-         * bound now. */
++        /*
++         * Already made at this size (one frame buffer per process, like EAGL's): behind whichever texture is
++         * bound now -- and that is the whole problem when it is another context's texture. A second context
++         * asking for the size the owner already has gains nothing by taking it and costs the owner everything,
++         * so it is refused and presents by readback instead. Office Jerk is the case: two ES 1.1 contexts, both
++         * wanting 320x480, and the second one's bind was leaving the first with an incomplete framebuffer and
++         * every draw thrown away for the rest of the run.
++         *
++         * A DIFFERENT size still rebuilds below, whoever asks. That is the one case where the asking context
++         * knows something the owner does not -- the drawable really has changed -- and it is how a new app takes
++         * the surface over from the one before it.
++         */
++        if (angle_surf_owner && angle_surf_owner != angle_current) {
++            static bool said;
++            if (!said) {
++                said = true;
++                fprintf(stderr, "[gles-angle] the %ux%u frame buffer stays with the context already rendering "
++                        "into it; this one presents by readback\n", w, h);
++            }
++            return false;
++        }
+         eglReleaseTexImage(angle_display, angle_surf_pbuffer, EGL_BACK_BUFFER);
+-        return eglBindTexImage(angle_display, angle_surf_pbuffer, EGL_BACK_BUFFER);
++        if (!eglBindTexImage(angle_display, angle_surf_pbuffer, EGL_BACK_BUFFER)) {
++            angle_surf_owner = NULL;
++            return false;
++        }
++        angle_surf_owner = angle_current;
++        return true;
+     }
+     if (angle_surf_pbuffer != EGL_NO_SURFACE) {
+         /*
+@@ -294,6 +331,7 @@
+             angle_surf = NULL;
+         }
+         angle_surf_w = angle_surf_h = 0;
++        angle_surf_owner = NULL;
+     }
+     const char *ext = eglQueryString(angle_display, EGL_EXTENSIONS);
+     if (!ext || !strstr(ext, "EGL_ANGLE_iosurface_client_buffer")) {
+@@ -350,6 +388,7 @@
+     }
+     angle_surf_w = w;
+     angle_surf_h = h;
++    angle_surf_owner = angle_current;
+     fprintf(stderr, "[gles-angle] frame buffer on an IOSurface (%ux%u, %zu bytes a row)\n",
+             w, h, IOSurfaceGetBytesPerRow(angle_surf));
+     return true;

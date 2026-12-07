@@ -127,7 +127,44 @@ enum Reports {
 
     static func summary(_ context: Context) -> String {
         let log = (try? String(contentsOf: LTMLog.url, encoding: .utf8)) ?? ""
-        return header(context) + "\n\nLog (the lines that matter):\n" + importantLines(log).joined(separator: "\n")
+        return header(context) + kernelSaid() + "\n\nLog (the lines that matter):\n"
+            + importantLines(log).joined(separator: "\n")
+    }
+
+    /// What the guest's kernel said about code signing, pulled out of serial.log into the report.
+    ///
+    /// serial.log has been in every report ever sent and had never been read, and it was carrying the answer to a
+    /// question three updates were spent on. On iPhone OS 2 it says, in the kernel's own words:
+    ///
+    ///     AMFI: Invalid signature but permitting execution
+    ///     CODESIGNING: vm_fault_enter(0x1000): page 0xe01e61e0 obj 0xc51d7af0 off 0x0 *** INVALID PAGE ***
+    ///
+    /// -- so amfi_allow_any_signature=1 does work on that version, and the page check is a separate thing that
+    /// rejects a page after AMFI has already let the process start. Nothing in lighttouch.log can tell those two
+    /// apart. The seatbelt lines name the container each process got, which is how to tell whether an app was
+    /// ever executed at all rather than merely listed.
+    static func kernelSaid(limit: Int = 40) -> String {
+        guard let text = try? String(contentsOf: LTMLog.serialURL, encoding: .utf8) else { return "" }
+        let wanted = ["CODESIGNING", "AMFI:", "Builtin profile:", "Container:", "codesign", "Sandbox"]
+        var seen: [String: Int] = [:]
+        var lines: [String] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard wanted.contains(where: { line.contains($0) }) else { continue }
+            // The same line hundreds of times says one thing; say it once with its count. Addresses differ every
+            // time, so they are not part of what makes a line the same line.
+            let shape = line.replacingOccurrences(of: "0x[0-9a-fA-F]+", with: "0x…",
+                                                  options: .regularExpression)
+            seen[shape, default: 0] += 1
+            if seen[shape] == 1 { lines.append(shape) }
+        }
+        guard !lines.isEmpty else { return "" }
+        let body = lines.prefix(limit).map { line -> String in
+            let n = seen[line] ?? 1
+            return "  " + line + (n > 1 ? "  (x\(n))" : "")
+        }
+        return "\n\nWhat the guest's kernel said (serial.log):\n" + body.joined(separator: "\n")
+            + (lines.count > limit ? "\n  … and \(lines.count - limit) more kinds; serial.log has them all" : "")
     }
 
     /// A binary PPM (P6, RGB) or PGM (P5, grey) as the GL host writes them -- "P6\nW H\n255\n" then the pixels --

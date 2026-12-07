@@ -819,6 +819,59 @@ extension GuestAgent {
                 log("What the device has said about \(executable) \u{2014} " + said)
             }
         }
+        // 11. Ask the device to open it, and say whether its kernel ever saw the binary.
+        //
+        // On iPhone OS 2 the app is installed, listed, signed with SHA-1 over its real code, byte-for-byte on the
+        // device, armv6, and asks for a version this device is -- and it does not open when tapped. Every one of
+        // those facts came out of lighttouch.log. What that log cannot say is whether SpringBoard ever got as far
+        // as executing the binary, and serial.log can: the kernel names the container of each process it starts
+        // ("Builtin profile: container", "Container: /private/var/mobile/Applications/..."), and it says
+        // separately whether AMFI let an invalid signature through and whether a page then failed its hash.
+        //
+        // So: note how long serial.log is, ask the device to launch the app, wait, and report only what the
+        // kernel said after that point. Three readings, and they do not overlap:
+        //
+        //   * the app's own container appears        -> it was executed; a failure after this is the app's own
+        //   * CODESIGNING ... INVALID PAGE appears   -> the page check killed it, signature work is not done
+        //   * neither appears                        -> SpringBoard never executed it, and the app list or
+        //                                               LaunchServices is where to look, not the signature
+        if major <= 2, ops.contains("launch") {
+            var before: UInt64 = 0
+            if let handle = try? FileHandle(forReadingFrom: LTMLog.serialURL) {
+                before = (try? handle.seekToEnd()) ?? 0
+                try? handle.close()
+            }
+            let asked = await launchApp(bundleID: bundleID)
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            var fresh = ""
+            var grew = 0
+            if let handle = try? FileHandle(forReadingFrom: LTMLog.serialURL) {
+                try? handle.seek(toOffset: before)
+                let data = (try? handle.readToEnd()) ?? Data()
+                try? handle.close()
+                grew = data.count
+                fresh = String(decoding: data, as: UTF8.self)
+            }
+            // The kernel prints the container one character short -- every one in the 6 December serial log is 35
+            // characters where a UUID is 36 -- so this matches on a prefix. 24 is well inside the truncation and
+            // long enough that two containers cannot collide.
+            let container = URL(fileURLWithPath: appPath).deletingLastPathComponent().lastPathComponent
+            let stem = String(container.prefix(24))
+            let ran = stem.count >= 24 && fresh.contains(stem)
+            let pageKilled = fresh.contains("INVALID PAGE")
+            let permitted = fresh.contains("AMFI: Invalid signature but permitting execution")
+            log("Asked the device to open \(display): the request \(asked ? "went through" : "was refused")."
+                + " In the \(grew) bytes its kernel wrote after that: "
+                + (ran
+                   ? "the binary WAS executed (its container \(container) appears), so what stops it is inside the "
+                     + "app or just after exec, not the app list"
+                   : "no sign of the binary being executed, so SpringBoard did not get that far \u{2014} the app "
+                     + "list or LaunchServices is the place to look, not the signature")
+                + (pageKilled ? ". A page failed its hash (CODESIGNING ... INVALID PAGE), so the signature work "
+                   + "is not finished after all" : "")
+                + (permitted ? ". AMFI let an invalid signature through, so amfi_allow_any_signature does work "
+                   + "on this version" : ""))
+        }
         progress(1, "Installed")
         return InstalledApp(name: display, bundleID: bundleID, path: appPath, needsRestart: needsRestart)
     }

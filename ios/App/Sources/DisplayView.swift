@@ -401,7 +401,37 @@ final class DisplayUIView: UIView {
         guard let qemu else { return }
         let r = imageRect, p = unturned(touch.location(in: self))
         let nx = min(max((p.x - r.minX) / r.width, 0), 1), ny = min(max((p.y - r.minY) / r.height, 0), 1)
+        if phase == 0 { sayTouch(touch.location(in: self), p, r, nx, ny, slot: slot) }
         qemu.touch(Int32(slot), phase, nx, ny)
+    }
+
+    /// How many touch-downs have been described. There is a cap because this is a diagnostic, not a trace: a
+    /// minute of play is hundreds of taps and the log has a size budget.
+    private static var touchesSaid = 0
+    /// Clamped away from the edge, so a tap at the far edge of a letterboxed picture is visible as one.
+    private static var touchesClamped = 0
+
+    /// What a tap turned into on its way to the guest.
+    ///
+    /// There was no touch line anywhere in the log, which meant a tap that lands in the wrong place and a tap the
+    /// app ignores looked identical from the outside -- and Kitten Cat Simulator takes no taps on its start screen
+    /// while Pocket God, which presents the same 960x640 against the same 640x960 panel, takes them fine. Those
+    /// two differ in something this line will show: the turn, the picture's shape, where it sits in the view, and
+    /// the pair actually sent.
+    private func sayTouch(_ raw: CGPoint, _ p: CGPoint, _ r: CGRect,
+                          _ nx: CGFloat, _ ny: CGFloat, slot: Int) {
+        // A tap outside the picture is clamped to its edge, which silently turns a miss into a hit on the border.
+        // Worth counting separately: a run where every tap is clamped is a picture the view thinks is elsewhere.
+        let outside = p.x < r.minX || p.x > r.maxX || p.y < r.minY || p.y > r.maxY
+        if outside { Self.touchesClamped += 1 }
+        guard Self.touchesSaid < 24 else { return }
+        Self.touchesSaid += 1
+        LTMLog.note(String(
+            format: "touch: slot %d down at %.0f,%.0f in the view, %.0f,%.0f in the picture; "
+                + "turns %d, picture %.0fx%.0f shown at %.0f,%.0f size %.0fx%.0f; sent %.4f,%.4f%@",
+            slot, raw.x, raw.y, p.x, p.y, shownTurns,
+            imageSize.width, imageSize.height, r.minX, r.minY, r.width, r.height, nx, ny,
+            outside ? " (OUTSIDE the picture, clamped to its edge; \(Self.touchesClamped) so far)" : ""))
     }
 
     /// Which finger is which. The guest takes two slots; the first touch down owns slot 0 and the second owns
@@ -424,7 +454,19 @@ final class DisplayUIView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            guard let index = slot(for: touch, claiming: true) else { continue }
+            guard let index = slot(for: touch, claiming: true) else {
+                // Both slots are taken, so this touch goes nowhere. The guest takes two and no more, so a third
+                // finger landing here is ordinary -- but a slot held by a touch that ended and was never released
+                // would drop every touch from here on, and that is indistinguishable from the outside without
+                // this line.
+                if Self.touchesSaid < 24 {
+                    Self.touchesSaid += 1
+                    LTMLog.note("touch: dropped -- both guest slots are already claimed"
+                        + (slots.contains(where: { $0?.phase == .ended || $0?.phase == .cancelled })
+                           ? ", and one of them is held by a touch that has already ended" : ""))
+                }
+                continue
+            }
             send(touch, phase: 0, slot: index)
         }
         // Any tap puts focus back on the hardware-keyboard bridge, so a connected keyboard keeps typing into the guest.

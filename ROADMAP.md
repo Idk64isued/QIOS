@@ -83,14 +83,24 @@ device's own installer for the first time: six staging stages and then `Error = 
 lt-install loads (10.4.2's classic binding, confirmed on device), installd runs, and only AppSync is missing from
 it. The app itself is ruled out: armv6, needs iOS 2.0, re-signed with SHA-1, byte-for-byte on the device.
 
-What is left is why AppSync is not in installd. `libappsync.dylib` is present (134624 bytes); installd's launchd job
-could not be read. 10.4.7 looks for the dyld restriction marker on iPhone OS 2 (the gate was `major >= 4`), re-signs
-the edited installd for that kernel, and reports why the job could not be read and what else is in LaunchDaemons.
-Three outcomes to look for next run: the marker is there and gets renamed; it is not there and the insertion is
-being lost some other way; or there is no job at all on that version, which would mean installd is started another
-way and needs a different route entirely.
+**There is no installd to put AppSync into on iPhone OS 2.** `com.apple.mobile.installd.plist` and
+`com.apple.installd.plist` are both absent, nothing in LaunchDaemons has "install" in its name, and
+`/usr/libexec/installd` cannot be read either. Several updates were spent inserting `libappsync.dylib` into a job
+that does not exist on this version. Something answers the install request and runs through `VerifyingApplication`
+before refusing -- finding out what that actually is, on the device, is the next step, and it must not be guessed
+from memory again.
 
-**Games that used to work and reportedly stopped — fixed, awaiting the test.** Two separate causes, both found.
+Separately: nothing is wrong with the apps themselves. armv6, asking for a version this device is, re-signed with
+SHA-1 over their real code, byte-for-byte on the device, entries shaped like iOS's own, all notifications sent. And
+`amfi_allow_any_signature=1` is confirmed working from serial.log -- "AMFI: Invalid signature but permitting
+execution". 10.5 asks the device to open the app after installing it and reports whether the kernel ever saw the
+binary; that one line decides whether the remaining work is signing or the app list.
+
+**Games that used to work and reportedly stopped — fixed and confirmed.** Two separate causes, both found, and the
+20:37 report confirms **Angry Birds 1.0, Kitten Cat Simulator, SimCity Deluxe, Flick Kick, Subway Surfers and
+Minecraft** all drawing real colour. Office Jerk needed a third fix (patch 0062): the second context did not have to
+rebuild the shared surface to take it, because `eglBindTexImage` binds one pbuffer to one texture process-wide and
+the release before it is not scoped to a context. The surface now has an owner.
 
 The big one was **PVRTC**, fixed in this update by patch 0059: the check that was supposed to keep compressed PVRTC
 away from the emulated ES 1.1 context looked for the spelling `OpenGL ES-CM 1.1`, and ANGLE reports `OpenGL ES 1.1`.

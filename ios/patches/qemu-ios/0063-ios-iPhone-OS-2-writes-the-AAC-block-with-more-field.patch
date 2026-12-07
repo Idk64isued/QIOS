@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 21:25:00 -0700
+Subject: [PATCH] ios: iPhone OS 2 writes the AAC block with more fields set,
+ not a different rate
+
+Patch 0058 asked where the audio stopped on iPhone OS 2 and got one line:
+
+  [amc] the driver is feeding compressed audio to the decoder
+
+and then nothing. No transfer line, ever, because nothing was decoded.
+Patch 0050's dump says why in full:
+
+  AMC: DMA decode failed -- the AAC parameter block is not a shape this
+  decoder knows: program 1 wanted form 7, got 3095; rate index -1;
+  block 170c 007c 120c 0400 120c 207c
+
+3095 is 0x0c17, and the refusal is an equality test against 7.
+
+The word is a mask of which fields follow, not a name. Every form read
+off a device is 2^n - 1, with the fields at +2, +4, +6 in order, and the
+rate is field 2 at +6 in all three:
+
+  form  bits set              fields  rate
+  0x07  0,1,2                 0..2    index at +6
+  0x1f  0,1,2,3,4             0..4    Hz across +4/+6, +8/+10 zero
+  0x7f  0,1,2,3,4,5,6         0..6    encoder: channels +4, rate +8
+
+iPhone OS 2.2.1's 0x0c17 is bits 0, 1, 2 and 4, with 10 and 11 also set.
+Form 7's three low bits are there, and its +6 holds 4 -- index 4 is
+44100, the rate of the file that was playing, in the place form 7 keeps
+it. The block was never a different shape. It was form 7 with more bits
+set, refused by an equality test.
+
+So the three low bits identify the layout and a rate index that does not
+validate is still refused, which keeps an unknown form getting the same
+loud refusal with its block printed rather than a wrong rate. 0x1f and
+0x7f are matched exactly and first, because their low three bits are set
+too: 0x7f is the encoder's block, whose +4 is a 32-bit channel count, so
+reading its +6 as an index would call every Voice Memos recording 96 kHz.
+
+Mirrored against every block form in this file plus the refusal cases.
+Nothing that decodes today changes; the only newly accepted blocks are
+those with form 7's low bits AND a valid index:
+
+  AAC-LC form 7, +6 = 4             44100 Hz -> 44100 Hz
+  HE-AAC 0x1f, 44100 (n90ap)        44100 Hz -> 44100 Hz
+  HE-AAC 0x1f with +8 nonzero        refused -> refused
+  encoder 0x7f, 1ch 44100 64k        refused -> refused
+  form 7 with a bogus index          refused -> refused
+  iPhone OS 2's 0x0c17               refused -> 44100 Hz
+  0x0c17 with a bogus index          refused -> refused
+  a form without the low bits        refused -> refused
+
+It says what it assumed, once per form, so a run that still has no sound
+says whether this was the only thing in the way.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/ipod_touch_amc.c
++++ b/hw/arm/ipod_touch_amc.c
+@@ -288,18 +288,59 @@
+ 
+ static int amc_aac_rate(const uint8_t *config)
+ {
++    unsigned fields = lduw_le_p(config);
+     unsigned rate = ((uint32_t)lduw_le_p(config + 4) << 16) | lduw_le_p(config + 6);
+ 
+-    if (lduw_le_p(config) == 7) {
+-        return lduw_le_p(config + 6) < ARRAY_SIZE(amc_rates) ? lduw_le_p(config + 6) : -1;
+-    }
+-    if (lduw_le_p(config) != 0x1f || lduw_le_p(config + 8) || lduw_le_p(config + 10)) {
++    /*
++     * The 0x1f and 0x7f forms are matched exactly, and before form 7, because their low three bits are set too.
++     * 0x1f takes the rate in Hz across +4/+6; 0x7f is the encoder's block, whose +4 is a 32-bit channel count, so
++     * its +6 is that count's high half and reading it as a rate index would give index 0 and call every
++     * recording 96 kHz.
++     */
++    if (fields == 0x7f) {
++        return -1;      /* the encoder program's block; not a decode rate */
++    }
++    if (fields == 0x1f) {
++        if (lduw_le_p(config + 8) || lduw_le_p(config + 10)) {
++            return -1;
++        }
++        for (unsigned i = 0; i < ARRAY_SIZE(amc_rates); i++) {
++            if (amc_rates[i] == rate) {
++                return i;
++            }
++        }
+         return -1;
+     }
+-    for (unsigned i = 0; i < ARRAY_SIZE(amc_rates); i++) {
+-        if (amc_rates[i] == rate) {
+-            return i;
++    /*
++     * Form 7 keeps a rate index at +6, and the word is a mask of which fields follow rather than a name: every
++     * form read off a device is 2^n - 1 with the fields at +2, +4, +6 ... in order, and the rate is field 2 at +6
++     * in all of them -- 7 is fields 0..2, 0x1f is 0..4, 0x7f is 0..6.
++     *
++     * iPhone OS 2.2.1 writes 0x0c17, which is fields 0, 1, 2 and 4 with bits 10 and 11 also set, and its +6 holds
++     * 4 -- index 4 is 44100, the rate of the file that was playing. So the three low bits are what says this is
++     * form 7's layout and the rest is something 2.x adds that a decode does not need. Testing the word for
++     * equality with 7 refused that block outright, which is why music on iPhone OS 2 was silent with the playhead
++     * advancing: AMC decodes every sound the system plays.
++     *
++     * An index that does not validate is still refused, so a form that merely happens to have these bits set does
++     * not get a wrong rate -- it gets the same refusal, with its block printed.
++     */
++    if ((fields & 7) == 7) {
++        unsigned index = lduw_le_p(config + 6);
++
++        if (index >= ARRAY_SIZE(amc_rates)) {
++            return -1;
++        }
++        if (fields != 7) {
++            static unsigned said;
++            if (said != fields) {
++                said = fields;
++                fprintf(stderr, "[amc] parameter block 0x%04x has form 7's three low bits and a rate index of "
++                        "%u (%u Hz) where form 7 keeps it; decoding it as AAC-LC\n",
++                        fields, index, amc_rates[index]);
++            }
+         }
++        return (int)index;
+     }
+     return -1;
+ }
+@@ -483,7 +524,7 @@
+             int index = amc_aac_rate(config);
+             unsigned frequency = index;
+             /* Each of 7E18's AAC programs takes one form of the block. */
+-            if (index < 0 || (program == AMC_AAC && lduw_le_p(config) != 7) ||
++            if (index < 0 || (program == AMC_AAC && (lduw_le_p(config) & 7) != 7) ||
+                 (program == AMC_HEAAC && lduw_le_p(config) != 0x1f)) {
+                 /*
+                  * This is where iPhone OS 2.2.1 stops, every time, on a plain AAC file that plays on 3.x and later

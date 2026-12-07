@@ -3,6 +3,129 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.5
+
+**iPhone OS 2 music: found it. The AAC parameter block was never a different shape.**
+
+Patch 0058 asked where the audio stopped and got exactly one line -- `the driver is feeding compressed audio to the
+decoder` -- and then no transfer line at all, because nothing was ever decoded. Patch 0050's dump said why in full:
+
+```
+AMC: DMA decode failed -- the AAC parameter block is not a shape this decoder knows:
+program 1 wanted form 7, got 3095; rate index -1; block 170c 007c 120c 0400 120c 207c
+```
+
+3095 is `0x0c17`, and the refusal was an **equality test against 7**.
+
+That word is a mask of which fields follow, not a name. Every form read off a real device is 2^n - 1, with the
+fields at +2, +4, +6 in order, and **the rate is field 2 at +6 in all of them**:
+
+| form | bits set | where the rate is |
+|---|---|---|
+| `0x07` | 0,1,2 | index at +6 |
+| `0x1f` | 0,1,2,3,4 | Hz across +4/+6, +8/+10 zero |
+| `0x7f` | 0..6 | encoder: channels +4, rate +8 |
+
+iPhone OS 2.2.1's `0x0c17` is bits 0, 1, 2 and 4 with 10 and 11 also set. **Form 7's three low bits are there, and
+its +6 holds 4 -- index 4 is 44100 Hz, the rate of the file that was playing, in the exact place form 7 keeps it.**
+The block was form 7 all along with more bits set, and an equality test threw it away. Since every sound the system
+plays goes through AMC, that is the silence with the playhead advancing, for both MP3 and M4A.
+
+**Patch 0063** keys on the three low bits and still refuses a rate index that does not validate, so an unknown form
+gets the same loud refusal with its block printed instead of a wrong rate. `0x1f` and `0x7f` are matched exactly and
+first, because their low bits are set too -- `0x7f` is the encoder's block, whose +4 is a 32-bit channel count, so
+reading its +6 as an index would call every Voice Memos recording 96 kHz. Mirrored against every form in the file:
+nothing that decodes today changes.
+
+### serial.log has been in every report ever sent, and had never been read
+
+It was carrying answers to questions this project has spent updates on. In the guest kernel's own words:
+
+```
+AMFI: Invalid signature but permitting execution
+CODESIGNING: vm_fault_enter(0x1000): page 0xe01e61e0 obj 0xc51d7af0 off 0x0 *** INVALID PAGE ***
+it_agent[57] Builtin profile: container (seatbelt)
+it_agent[57] Container: /private/var/mobile/Applications/5B920495-7093-46BD-B6B9-1CAFF4D00C8
+```
+
+Three things fall out of that:
+
+- **`amfi_allow_any_signature=1` does work on iPhone OS 2.** AMFI permits an invalid signature and says so. That
+  retires a standing assumption.
+- **The page check is a separate thing that fires after AMFI has already let the process start**, and it appears
+  exactly twice in a session with exactly two Control 3 runs -- the deliberately-unsigned helper, which exists to
+  prove the page check is real. It did. Nothing in `lighttouch.log` can tell those two mechanisms apart.
+- The kernel **names the container of every process it starts**, which is how to tell an app that was executed and
+  failed from an app SpringBoard never executed at all. That distinction is the whole of the "installed apps do not
+  open" question and there has never been a way to answer it.
+
+The report now carries a **What the guest's kernel said** section, deduplicated by shape with counts, so this is
+never again sitting in a side file nobody opens.
+
+### The AppSync route does not exist on iPhone OS 2
+
+```
+installd's job: com.apple.mobile.installd: no such file; com.apple.installd: no such file.
+Nothing in LaunchDaemons has "install" in its name
+installd: couldn't read /usr/libexec/installd to check why it refused
+```
+
+**There is no launchd job for installd on 2.2.1, and no binary at that path.** Every update that worked on inserting
+`libappsync.dylib` into installd's job environment was working on something that is not there on this version.
+Something does answer the install request -- it runs all the way through `VerifyingApplication` before
+`ApplicationVerificationFailed` -- but it is not a daemon by that name, and the next attempt has to find out what it
+actually is rather than assume.
+
+Meanwhile, nothing else about the hand-installed apps is wrong. Both were armv6, both asked for a version this
+device is, both were re-signed with SHA-1 over their real code, both arrived byte-for-byte, both got an entry shaped
+like one iOS wrote itself, and all three install notifications went out. **Patch-free addition:** after a hand
+install on iPhone OS 2 the app is now asked to open, and the report says which of three things the kernel then saw
+-- the app's own container (it ran), an INVALID PAGE (the page check killed it), or neither (SpringBoard never
+executed it, and the app list is the place to look).
+
+### Added: a touch line, for the first time
+
+Kitten Cat Simulator takes no taps on its start screen while Pocket God, which presents the same 960x640 against the
+same 640x960 panel, takes them fine. There was **no touch logging anywhere**, so a tap that lands in the wrong place
+and a tap the app ignores looked identical from outside. Each touch-down now says where it landed in the view, where
+that is in the picture, the turn, the picture's shape and position, and the pair sent to the guest -- capped at 24 a
+run, with a separate count of taps clamped to the picture's edge, and a line when a touch is dropped because both
+guest slots are claimed (naming the case where one is held by a touch that already ended).
+
+### Fixed: Office Jerk -- the second context did not need to rebuild the surface to steal it
+
+10.4.9's patch 0060 worked exactly as designed. The log proves it: the destructive rebuild is gone, the second
+context adopts 320x480 as asked, **and the colour attachment still goes.** The comment on the code it did not touch
+said why all along:
+
+```c
+/* Already made at this size (one frame buffer per process, like EAGL's):
+ * behind whichever texture is bound now. */
+eglReleaseTexImage(angle_display, angle_surf_pbuffer, EGL_BACK_BUFFER);
+return eglBindTexImage(angle_display, angle_surf_pbuffer, EGL_BACK_BUFFER);
+```
+
+`eglBindTexImage` binds one pbuffer to one texture, process-wide, and that `eglReleaseTexImage` is **not scoped to a
+context**: it takes the pbuffer off whatever texture was holding it. "Behind whichever texture is bound now" is
+right with one context and a theft with two. `host GL up: ... present by IOSurface` for Office Jerk's second
+context is the theft in one line, and the first context is incomplete four lines later.
+
+**Patch 0062** gives the surface an owner. A context asking for the size the owner already has gains nothing by
+taking it and costs the owner everything, so it is refused and presents by readback -- correct, and slower only for
+the apps that do this. A **different** size still rebuilds, whoever asks: that is the one case where the asking
+context knows something the owner does not, and it is how each new app takes the surface over from the one before
+it. Destroying the owning context hands the surface on.
+
+### Confirmed working in the 20:37 report, nine apps in one session
+
+**Angry Birds 1.0, Kitten Cat Simulator, SimCity Deluxe, Flick Kick Field Goal, Subway Surfers and Minecraft all
+read real colour on the drawable** -- Angry Birds across twenty distinct readings of sky and grass, SimCity on blue
+and green terrain. 10.4.9's patch 0060 fired three times and only where predicted: Office Jerk, Kitten Cat and Angry
+Birds, the three apps whose drawable is not the panel's size. Kitten Cat and Angry Birds were fixed by it outright.
+
+Patch 0061 also did its job: the drawable reading is real now, and the apps that read `0,0,0` are the ones that
+genuinely are black.
+
 ## Halcyon 10.4.9
 
 **Office Jerk: a second GL context was pulling the frame buffer out from under the first one**
