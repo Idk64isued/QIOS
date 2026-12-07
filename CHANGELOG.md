@@ -3,6 +3,114 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.4.9
+
+**Office Jerk: a second GL context was pulling the frame buffer out from under the first one**
+
+Confirmed first: with "Smaller textures" off, **Shadowgun, Need for Speed Shift, Pocket God and Flick Kick Field
+Goal all render correctly**, and Flick Kick's long-unexplained white box is gone -- so that was PVRTC too. **Infinity
+Blade boots and holds a flat 34.7 fps.** Office Jerk was the one app in that report still broken, and its log says
+why without any guessing needed.
+
+There is one IOSurface per process. `gles_host_init` runs per *context*. It asked for the panel's size every time,
+and since update 69 a different size means the surface is torn down and rebuilt -- so **the second context in a
+process destroyed the surface the first context's colour texture was attached to.** That first context was then
+holding a framebuffer with no colour attachment and its own depth and stencil renderbuffers still at the old size,
+which is `GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT`, and it is permanent.
+
+Seven apps in one report, and only one of them has two contexts:
+
+| app | contexts | surface rebuilds | presenting | incomplete |
+|---|---|---|---|---|
+| Flick Kick Field Goal | 1 | -- | 640x960 | 0 |
+| **Office Jerk** | **2** | 640x960->320x480, ->640x960 | 320x480 | **1** |
+| Pocket God | 1 | 640x960->960x640 | 960x640 | 0 |
+| NFS Shift | 0 | -- | 640x960 | 0 |
+| Shadowgun | 1 | 640x960->960x640 | 960x640 | 0 |
+| Infinity Blade | 1 | 960x640->640x960, ->960x640 | 960x640 | 0 |
+| Subway Surfers | 0 | -- | 640x960 | 0 |
+
+The one app with two contexts is the one app with a broken framebuffer. Office Jerk is a **320x480 app on a 640x960
+panel**, which is why it is the one with a size to lose, and its own log carries the whole sequence:
+
+```
+[gles-angle] frame buffer 640x960 -> 320x480: rebuilding its IOSurface   <- the app's own drawable
+[gles] present target -> base=0x09520000 320x480 (change #1 at frame 0)
+[gles-angle] context api=1 ...                                           <- the second context
+[gles-angle] frame buffer 320x480 -> 640x960: rebuilding its IOSurface   <- and there it goes
+[gles] DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741825, status 0x8cd6)
+[gles]   an attachment call did reach the host: the attachment itself failed
+[gles] REFUSED draw-error:0x506                                          <- every draw from then on
+```
+
+while CoreAnimation went on presenting 320x480 for the rest of the run -- 32 buffer changes in 32 frames -- into a
+framebuffer that could not take a pixel.
+
+**Patch 0060**: a context that finds a frame buffer already there **adopts** it instead of rebuilding it. Where that
+size is wrong for the new context, the two paths that actually know the right one still correct it -- the guest's own
+drawable-storage call, and the present adopting the size CoreAnimation hands it -- and both rebuild all three
+attachments together, so the framebuffer stays complete. **Nothing changes for a process with one context**, which
+is every other app in the table, because the first time through there is no surface to adopt.
+
+**This is not 10.4.6 again.** That one remembered a *number* -- a process-wide static set when the guest declared its
+drawable -- and broke every game, because a size remembered from one app outlived it and was forced on the next.
+This asks the **live surface**, which is built and torn down by the one function that owns it, so when there is
+nothing to adopt there is nothing to read.
+
+### Fixed: the log has been calling every drawable black, including ones on the screen
+
+```
+[gles]   drawable mean rgb = 0,0,0
+```
+
+All seven apps above, every frame. Four of them were photographed *while that line was being written*, showing
+Shadowgun's lighting, NFS's track, Pocket God's island and Flick Kick's stadium with NEW HIGHSCORE across it.
+
+The line read `gh.readback`, guarded by nothing but that buffer being allocated -- which it always is, with
+`g_malloc0`. When the present goes by IOSurface it never writes a byte into `gh.readback`, so **what the line
+reported was the calloc**, on every frame of every app on every device since the surface present landed. "The
+drawable is black" is the most consequential thing this log can say and it has been saying it unconditionally; it
+is behind at least two wrong diagnoses in this series. **Patch 0061** reads the surface when there is one, in the
+panel's BGRA order and indexed by its padded rows, and when there is neither surface nor readback it says so
+instead of printing a number that means nothing.
+
+## Halcyon 10.4.9 (also in this update)
+
+**The games were broken by PVRTC after all, and patch 0049 has never once done its job**
+
+0049 asks each GL context whether PVRTC may stay compressed, and refuses the emulated ES 1.1 one -- which
+advertises the extension and then draws it black. It has never refused anything. The test reads:
+
+```c
+/* "OpenGL ES-CM 1.1 ..." is the ES 1.1 context; "OpenGL ES 3.0 ..." is the other one. */
+angle_es1 = renderer && strstr(renderer, "ANGLE") && strstr(version, "ES-CM");
+```
+
+and every log this project has produced says:
+
+```
+[gles-pvrtc] OpenGL ES 1.1 (ANGLE 2.1.1 git hash: 3d5feae4378f) context has
+             GL_IMG_texture_compression_pvrtc: PVRTC stays compressed
+```
+
+**`OpenGL ES 1.1`. No `-CM`.** That spelling is the spec's and ANGLE does not use it, so the phrase never matched,
+the emulated context was never refused, and PVRTC reached the host compressed on exactly the context 0049 exists to
+protect. **Patch 0059** reads the version number instead, and takes both spellings.
+
+The symptom is the one 0049 was written for in the first place -- *"Wipeout, Wipeout 2 and Bejeweled drew their
+whole artwork black while text and uncompressed textures were perfect, with no GL error to catch."* Angry Birds 1.0
+is doing it now: birds, slingshot and grass right, sky and terrain white.
+
+**And upstream is unambiguous about this, which is the part worth remembering.** It decodes PVRTC on the CPU,
+always: *"desktop CGL has no PVRTC at all, nor does any GL this ever runs on outside iOS. So the choice is decode it
+here or render those titles untextured."* Handing it over compressed is entirely ours. It is off by default, it was
+switched on during testing, and it needed this check to be right before it was safe to switch on at all.
+
+**Two things went wrong in finding it.** 10.4.8 reverted patch 0056 blaming it for this -- that revert stands on its
+own evidence and is unaffected, but it was not the cause of the broken artwork. And 0049 was ruled out earlier on
+the reasoning that it was already in a build that worked, which was true and irrelevant: Angry Birds was never
+tested on that build. Both mistakes were made without reading upstream first, and upstream said so plainly.
+
 ## Halcyon 10.4.8
 
 **Patch 0056 is withdrawn. It broke every game, including ones that had been working.**

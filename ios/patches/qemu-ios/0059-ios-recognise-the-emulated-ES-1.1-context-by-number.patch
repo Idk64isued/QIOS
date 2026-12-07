@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 19:10:00 -0700
+Subject: [PATCH] ios: recognise the emulated ES 1.1 context by its version
+ number, not a phrase ANGLE never writes
+
+Patch 0049 asks each context whether PVRTC may stay compressed, and
+refuses the emulated ES 1.1 one, which advertises the extension and
+then draws it black. It never refused anything. The test was:
+
+  /* "OpenGL ES-CM 1.1 ..." is the ES 1.1 context; "OpenGL ES 3.0 ..." is the other one. */
+  angle_es1 = renderer && strstr(renderer, "ANGLE") && strstr(version, "ES-CM");
+
+and every log this project has produced says:
+
+  [gles-pvrtc] OpenGL ES 1.1 (ANGLE 2.1.1 git hash: 3d5feae4378f) context has
+               GL_IMG_texture_compression_pvrtc: PVRTC stays compressed
+
+"OpenGL ES 1.1". No "-CM" anywhere in it. "OpenGL ES-CM 1.1" is the
+spec's spelling and ANGLE does not use it, so the phrase never
+matched, the emulated context was never refused, and PVRTC reached
+the host compressed on exactly the context 0049 exists to protect.
+
+The symptom is the one that prompted 0049 in the first place --
+"Wipeout, Wipeout 2 and Bejeweled drew their whole artwork black while
+text and uncompressed textures were perfect, with no GL error to
+catch". Angry Birds 1.0 is doing it now: birds, slingshot and grass
+right, the sky and terrain white.
+
+Worth saying what upstream does here, because it is unambiguous and we
+drifted from it: it decodes PVRTC on the CPU, always. "Desktop CGL has
+no PVRTC at all, nor does any GL this ever runs on outside iOS. So the
+choice is decode it here or render those titles untextured." Handing
+it over compressed is ours, it is off by default, and it needs this
+check to be right before it is safe to turn on at all.
+
+So read the version number rather than matching a phrase, and take
+both spellings: "OpenGL ES-CM 1.1" and "OpenGL ES 1.1 (ANGLE ...)".
+Checked against every GL_VERSION string in the reports plus the
+spec's form.
+
+---
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 49463c7..c9e4a0b 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -3191,6 +3191,39 @@ static bool gles_is_paletted(uint32_t f)
+  * does exactly, and a driver that advertises the extension can still differ at edges and on odd sizes. Every
+  * upload falls back to decoding if the host refuses it, and Settings can turn it off per device.
+  */
++/*
++ * The ES major version a context reports, or 0 if it cannot be read.
++ *
++ * The spec's form for ES 1.1 is "OpenGL ES-CM 1.1", and a check for "ES-CM" was how the emulated ES 1.1 context
++ * used to be recognised. ANGLE does not write it that way. Every log this project has produced says:
++ *
++ *     [gles-pvrtc] OpenGL ES 1.1 (ANGLE 2.1.1 git hash: 3d5feae4378f) context has
++ *                  GL_IMG_texture_compression_pvrtc: PVRTC stays compressed
++ *
++ * "OpenGL ES 1.1", with no "-CM" anywhere in it. So the test never matched, the emulated ES 1.1 context was never
++ * refused, and PVRTC went to the host compressed on exactly the context that cannot draw it -- which is the whole
++ * thing the per-context question was added to prevent. Artwork vanished while sprites and text stayed perfect and
++ * no GL error was raised, the same signature that prompted it in the first place.
++ *
++ * Read the number instead of matching a phrase, and take both spellings.
++ */
++static int gles_es_major(const char *version)
++{
++    const char *p = version ? strstr(version, "OpenGL ES") : NULL;
++
++    if (!p) {
++        return 0;
++    }
++    p += strlen("OpenGL ES");
++    if (!strncmp(p, "-CM", 3)) {
++        p += 3;
++    }
++    while (*p == ' ') {
++        p++;
++    }
++    return (*p >= '1' && *p <= '9') ? *p - '0' : 0;
++}
++
+ static bool gles_pvrtc_native(void)
+ {
+     static int want = -1;
+@@ -3235,8 +3268,9 @@ static bool gles_pvrtc_native(void)
+         renderer = (const char *)glGetString(GL_RENDERER);
+         ext = (const char *)glGetString(GL_EXTENSIONS);
+         on = ext && strstr(ext, "texture_compression_pvrtc") ? 1 : 0;
+-        /* "OpenGL ES-CM 1.1 ..." is the ES 1.1 context; "OpenGL ES 3.0 ..." is the other one. */
+-        angle_es1 = renderer && strstr(renderer, "ANGLE") && strstr(version, "ES-CM");
++        /* ES 1.1 is the emulated context; ES 2.0 and 3.0 are ANGLE's own. Spelled "OpenGL ES-CM 1.1" by the
++         * spec and "OpenGL ES 1.1 (ANGLE ...)" by ANGLE, so go by the number. */
++        angle_es1 = renderer && strstr(renderer, "ANGLE") && gles_es_major(version) == 1;
+         if (on && angle_es1) {
+             on = 0;
+             fprintf(stderr, "[gles-pvrtc] %s context, emulated ES 1.1: advertises PVRTC and draws it black, so "
+-- 
+2.43.0

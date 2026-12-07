@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 6 Dec 2026 20:40:00 -0700
+Subject: [PATCH] ios: a new context must not take the frame buffer away from
+ the one using it
+
+There is one IOSurface per process. gles_host_init runs per context. It
+asked for the panel's size every time, and since update 69 a different
+size means a rebuild -- so the second context in a process destroyed the
+surface the first context's colour texture was attached to.
+
+The first context was then holding a framebuffer with no colour
+attachment and its own depth and stencil renderbuffers still at the old
+size. That is GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT, and it is permanent:
+nothing rebuilds a context's drawable attachments except a resize the
+guest asks for, and the guest has no idea anything is wrong.
+
+Office Jerk is the case, and the report that found it had six other apps
+to compare against:
+
+                 contexts  surface rebuilds            presenting  incomplete
+  Flick Kick            1  --                             640x960           0
+  Office Jerk           2  640x960->320x480, ->640x960    320x480           1
+  Pocket God            1  640x960->960x640               960x640           0
+  NFS Shift             0  --                             640x960           0
+  Shadowgun             1  640x960->960x640               960x640           0
+  Infinity Blade        1  960x640->640x960, ->960x640    960x640           0
+  Subway Surfers        0  --                             640x960           0
+
+One app has two contexts. The same app is the only one with an
+incomplete framebuffer. Its own log says the rest:
+
+  [gles-angle] frame buffer 640x960 -> 320x480: rebuilding its IOSurface
+  [gles] glFramebufferRenderbuffer(attach=0x8ce0 obj=1) on fb 1 -> DRAWABLE
+  [gles] present target -> base=0x09520000 320x480 (change #1 at frame 0)
+  [gles-angle] context api=1 ...                         <- the second one
+  [gles-angle] frame buffer 320x480 -> 640x960: rebuilding its IOSurface
+  [gles] DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741825, status 0x8cd6)
+  [gles]   an attachment call did reach the host: the attachment itself failed
+  [gles]   GL holds: color0=texture(1073741825) depth=renderbuffer(1073741825)
+                     stencil=renderbuffer(1073741825)
+  [gles] REFUSED draw-error:0x506                        <- every draw, after
+
+and CoreAnimation goes on presenting 320x480 for the rest of the run,
+32 buffer changes in 32 frames, into a framebuffer that cannot take a
+pixel. Office Jerk is a 320x480 app on a 640x960 panel, which is why it
+is the one that has a size to lose.
+
+So a context that finds a frame buffer already there adopts it instead of
+rebuilding it. Where that size is wrong for the new context, the two
+paths that actually know the right one still correct it -- the guest's
+GLES_OP_DRAWABLE_STORAGE and gles_present_to_surface adopting the size
+CoreAnimation presents into -- and both go through
+gles_drawable_storage, which rebuilds all three attachments together and
+so leaves the framebuffer complete.
+
+Nothing changes for a process with one context, which is every other app
+above, because there is no surface to adopt the first time through.
+
+This is not update 10.4.6 again. That one remembered a number -- a
+process-wide gles_ca_w/h set in gles_drawable_storage -- and broke every
+game, because a size remembered from one app outlived it and was forced
+on the next. This asks the live surface, which is built and torn down by
+the one function that owns it, so when there is nothing to adopt there is
+nothing to read.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -345,6 +345,7 @@
+                               unsigned long target,
+                               unsigned long internal_format,
+                               unsigned long format, unsigned long type);
++bool gles_eagl_iosurface_size(uint32_t *width, uint32_t *height);
+ void *gles_eagl_iosurface_lock(size_t *stride);
+ void gles_eagl_iosurface_unlock(void);
+ 
+@@ -1302,6 +1303,7 @@
+ static void gles_platform_make_current(void) { CGLSetCurrentContext(gh.cgl); }
+ /* gles-host-angle.c.inc: the attachment on an IOSurface through EGL_ANGLE_iosurface_client_buffer. */
+ static bool gles_platform_attach_iosurface(uint32_t w, uint32_t h) { return gles_angle_iosurface_bind(w, h); }
++static bool gles_platform_iosurface_size(uint32_t *w, uint32_t *h) { return gles_angle_iosurface_size(w, h); }
+ static void *gles_platform_frame_lock(size_t *stride) { return gles_angle_iosurface_lock(stride); }
+ static void gles_platform_frame_unlock(void) { gles_angle_iosurface_unlock(); }
+ 
+@@ -1329,6 +1331,11 @@
+                                     GL_UNSIGNED_BYTE);
+ }
+ 
++static bool gles_platform_iosurface_size(uint32_t *w, uint32_t *h)
++{
++    return gles_eagl_iosurface_size(w, h);
++}
++
+ static inline void *gles_platform_frame_lock(size_t *stride)
+ {
+     return gles_eagl_iosurface_lock(stride);
+@@ -1402,6 +1409,12 @@
+     return false;
+ }
+ 
++static bool gles_platform_iosurface_size(uint32_t *w, uint32_t *h)
++{
++    (void)w; (void)h;
++    return false;
++}
++
+ static inline void *gles_platform_frame_lock(size_t *stride)
+ {
+     return NULL;
+@@ -1780,7 +1793,54 @@
+         fprintf(stderr, "[gles] frame buffer %ux%u, from %s\n", GLES_FB_WIDTH, GLES_FB_HEIGHT,
+                 panel_w > 0 ? "the display's console" : "the machine (no console size yet)");
+     }
+-    if (!gles_charge_drawable(GLES_FB_WIDTH, GLES_FB_HEIGHT, NULL)) {
++
++    /*
++     * The size this context's frame buffer is built at: the panel's, unless a frame buffer already exists.
++     *
++     * There is one IOSurface per process and this function runs per context, so a second context used to ask for
++     * the panel's size unconditionally -- and gles_angle_iosurface_bind reads a different size as a resize, so it
++     * destroyed the surface the first context's colour texture was attached to and built a new one. The first
++     * context was left with a framebuffer whose colour attachment was gone while its own depth and stencil
++     * renderbuffers were still the old size, which is GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT, and every draw into
++     * the drawable from then on produced nothing. Office Jerk is the case: two ES 1.1 contexts, a 320x480
++     * drawable on a 640x960 panel, and a log that reads
++     *
++     *     [gles-angle] frame buffer 640x960 -> 320x480: rebuilding its IOSurface   (the app's own drawable)
++     *     [gles-angle] frame buffer 320x480 -> 640x960: rebuilding its IOSurface   (its second context, here)
++     *     [gles] DRAWING INTO INCOMPLETE framebuffer 1 (host 1073741825, status 0x8cd6)
++     *
++     * while CoreAnimation went on presenting 320x480 for the rest of the run. Every app in the same report with
++     * one context rendered correctly, including two that resize and one that resizes twice for rotation.
++     *
++     * So a context that finds a frame buffer already there adopts it rather than rebuilding it. Where that is the
++     * wrong size for this context, the paths that actually know the right one correct it: the guest's own
++     * GLES_OP_DRAWABLE_STORAGE, and gles_present_to_surface, which adopts the size CoreAnimation presents into.
++     * Those call gles_drawable_storage, which rebuilds all three attachments together and so stays complete.
++     *
++     * Note what this is not: a remembered number. Update 10.4.6 tried that -- a process-wide gles_ca_w/h set in
++     * gles_drawable_storage -- and it broke every game, because a size remembered from one app outlived it and
++     * was then forced on the next. The live surface is the only honest source: it is torn down and rebuilt by the
++     * one function that owns it, so when there is nothing to adopt there is nothing to read.
++     */
++    uint32_t fb_w = GLES_FB_WIDTH, fb_h = GLES_FB_HEIGHT;
++    uint32_t live_w = 0, live_h = 0;
++    if (!gles_no_iosurface && gles_platform_iosurface_size(&live_w, &live_h)
++        && (live_w != fb_w || live_h != fb_h)) {
++        /* Once per size, for the same reason the panel line above is: everything from here to the end of the
++         * charge runs again on every call while the drawable cannot be charged. */
++        static uint32_t took_w, took_h;
++        if (took_w != live_w || took_h != live_h) {
++            took_w = live_w;
++            took_h = live_h;
++            fprintf(stderr, "[gles] this context takes the frame buffer that is already here (%ux%u), not the "
++                    "panel's %ux%u: rebuilding it would pull the colour attachment out of the context using "
++                    "it\n", live_w, live_h, fb_w, fb_h);
++        }
++        fb_w = live_w;
++        fb_h = live_h;
++    }
++
++    if (!gles_charge_drawable(fb_w, fb_h, NULL)) {
+         return false;       /* not failed: a later call may find the memory given back */
+     }
+ 
+@@ -1808,9 +1868,9 @@
+      * texture storage is the fallback and stays the readback path. Either way
+      * this is the same attachment to the same FBO and the guest cannot tell.
+      */
+-    gh.iosurface = !gles_no_iosurface && gles_platform_attach_iosurface(GLES_FB_WIDTH, GLES_FB_HEIGHT);
++    gh.iosurface = !gles_no_iosurface && gles_platform_attach_iosurface(fb_w, fb_h);
+     if (!gh.iosurface) {
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, GLES_FB_WIDTH, GLES_FB_HEIGHT,
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fb_w, fb_h,
+                      0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+     }
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+@@ -1824,7 +1884,7 @@
+     gh.depth = gles_private_name(glIsRenderbufferEXT);
+     glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, gh.depth);
+     glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT,
+-                             GLES_FB_WIDTH, GLES_FB_HEIGHT);
++                             fb_w, fb_h);
+     glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT,
+                                  GL_RENDERBUFFER_EXT, gh.depth);
+     glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT,
+@@ -1844,7 +1904,7 @@
+                 "attachment; presenting by readback\n");
+         gh.iosurface = false;
+         glBindTexture(GL_TEXTURE_2D, gh.tex);
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, GLES_FB_WIDTH, GLES_FB_HEIGHT,
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, fb_w, fb_h,
+                      0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+         glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+                                   GL_TEXTURE_2D, gh.tex, 0);
+@@ -1887,7 +1947,7 @@
+     glBindTexture(GL_TEXTURE_2D, 0);
+     glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
+ 
+-    glViewport(0, 0, GLES_FB_WIDTH, GLES_FB_HEIGHT);
++    glViewport(0, 0, fb_w, fb_h);
+     glMatrixMode(GL_PROJECTION);
+     glLoadIdentity();
+     glMatrixMode(GL_MODELVIEW);
+@@ -1904,9 +1964,9 @@
+     gh.pointsize.client_state = GL_POINT_SIZE_ARRAY_OES;
+     gh.pointsize.size = 1;
+ 
+-    gh.drawable_width = GLES_FB_WIDTH;
+-    gh.drawable_height = GLES_FB_HEIGHT;
+-    gh.readback_size = (size_t)GLES_FB_WIDTH * GLES_FB_HEIGHT * 4;
++    gh.drawable_width = fb_w;
++    gh.drawable_height = fb_h;
++    gh.readback_size = (size_t)fb_w * fb_h * 4;
+     gh.readback = g_malloc0(gh.readback_size);
+     gh.inited = true;
+     if (trace_event_get_state_backends(TRACE_GLES_CONTEXT_LOG)) TRACE_PRINTF(trace_gles_context_log, "[gles-context] initialized %p legacy=%d\n", (void *)gh_current, gh_current == &gh_legacy);
+--- a/hw/arm/gles-host-angle.c.inc
++++ b/hw/arm/gles-host-angle.c.inc
+@@ -125,6 +125,7 @@
+ }
+ /* The iPhone's own ES has no EGL to hand an IOSurface to (EAGL's texImageIOSurface: is gles-host-eagl.c's): readback. */
+ static bool gles_angle_iosurface_bind(uint32_t w, uint32_t h) { (void)w; (void)h; return false; }
++static bool gles_angle_iosurface_size(uint32_t *w, uint32_t *h) { (void)w; (void)h; return false; }
+ static void *gles_angle_iosurface_lock(size_t *stride) { (void)stride; return NULL; }
+ static void gles_angle_iosurface_unlock(void) {}
+ #else
+@@ -248,6 +249,23 @@
+ /* The size the live IOSurface was made at, so a bind can tell a re-bind from a resize. */
+ static uint32_t angle_surf_w, angle_surf_h;
+ 
++/*
++ * The size of the surface that exists right now, for a caller that must not change it.
++ *
++ * There is one IOSurface per process and gles_host_init runs per context, so the second context to come up has
++ * to be told what the first one is already rendering into. Without this it asks for the panel's size, the bind
++ * below reads that as a resize, and the first context's colour attachment is destroyed under it.
++ */
++static bool gles_angle_iosurface_size(uint32_t *w, uint32_t *h)
++{
++    if (angle_surf_pbuffer == EGL_NO_SURFACE || !angle_surf_w || !angle_surf_h) {
++        return false;
++    }
++    *w = angle_surf_w;
++    *h = angle_surf_h;
++    return true;
++}
++
+ static bool gles_angle_iosurface_bind(uint32_t w, uint32_t h)
+ {
+     if (angle_display == EGL_NO_DISPLAY) return false;
+--- a/hw/arm/gles-host-eagl.c
++++ b/hw/arm/gles-host-eagl.c
+@@ -60,6 +60,7 @@
+                               unsigned long target,
+                               unsigned long internal_format,
+                               unsigned long format, unsigned long type);
++bool gles_eagl_iosurface_size(uint32_t *width, uint32_t *height);
+ void *gles_eagl_iosurface_lock(size_t *stride);
+ void gles_eagl_iosurface_unlock(void);
+ 
+@@ -185,6 +186,17 @@
+ /* The size gles_surf was made at, so a bind can tell a re-bind from a resize. */
+ static uint32_t gles_surf_w, gles_surf_h;
+ 
++/* The size of the surface that exists right now; see gles_angle_iosurface_size for why a caller needs it. */
++bool gles_eagl_iosurface_size(uint32_t *width, uint32_t *height)
++{
++    if (!gles_surf || !gles_surf_w || !gles_surf_h) {
++        return false;
++    }
++    *width = gles_surf_w;
++    *height = gles_surf_h;
++    return true;
++}
++
+ static void gles_dict_set_int(CFMutableDictionaryRef d, CFStringRef key, int v)
+ {
+     CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &v);

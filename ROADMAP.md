@@ -90,24 +90,30 @@ Three outcomes to look for next run: the marker is there and gets renamed; it is
 being lost some other way; or there is no job at all on that version, which would mean installd is started another
 way and needs a different route entirely.
 
-**Games that used to work and reportedly stopped — cause found, first repair withdrawn.** A second GL context puts
-the shared frame buffer surface back to the panel's size, and every present after it goes to the empty part. Office
-Jerk is 320x480 and Kitten Cat Simulator is 960x640; both go black that way, so the class is any app whose drawable
-is not the panel's size or orientation, not just small ones.
+**Games that used to work and reportedly stopped — fixed, awaiting the test.** Two separate causes, both found.
 
-Patch 0056 tried to fix it by remembering the declared size and was **reverted in 10.4.8**: it kept that size
-process-wide, and a drawable belongs to an app. One app setting 320x480 made every context built afterwards start
-there, and with one shared surface between apps the whole session thrashed -- Flick Kick went from drawing to 26
-black frames, Office Jerk lost its present targets entirely. It only appeared once several apps had run in one
-session, which is not how it was tested.
+The big one was **PVRTC**, fixed in this update by patch 0059: the check that was supposed to keep compressed PVRTC
+away from the emulated ES 1.1 context looked for the spelling `OpenGL ES-CM 1.1`, and ANGLE reports `OpenGL ES 1.1`.
+It never matched, so it never refused anything. With "Smaller textures" off, the 6 December report plus photographs
+confirm **Shadowgun, Need for Speed Shift, Pocket God and Flick Kick Field Goal** all rendering correctly.
 
-The next attempt needs the size scoped to whatever owns it -- the share group, or the app -- and should not be
-written until 0055's claim line and a multi-app session say what the real lifetime is. Do not reach for a third
-guess here.
+The second was **Office Jerk** alone, and patch 0060 fixes it. One IOSurface per process, `gles_host_init` per
+context: the second context asked for the panel's size, the surface was rebuilt at that size, and the first
+context's colour attachment went with it -- `GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT` (0x8cd6), permanently, while
+CoreAnimation kept presenting 320x480. Of the seven apps in that report, Office Jerk is the only one with two
+contexts and the only one with a broken framebuffer. A new context now adopts the frame buffer that is already
+there; a process with one context is unchanged, which is every other app.
 
-**Flick Kick Field Goal (sif.KIKFG2011) — draws, with a white box over the lower half.** Its whole log section is
-clean: no refusals, no incomplete framebuffers, 63 textures, nothing flagged, 640x960 throughout so patch 0056 does
-not touch it. A silent failure and the next thing to look at once NFL and SimCity have answers.
+0056's mistake is not repeated: that one remembered a number that outlived the app that set it. 0060 asks the live
+surface, so when there is nothing to adopt there is nothing to read.
+
+**To test:** Office Jerk, then **Kitten Cat Simulator** (960x640, expected to be the same bug and so also fixed),
+and **Angry Birds 1.0**, which has not been tried since 0059.
+
+**Flick Kick Field Goal (sif.KIKFG2011) — fixed.** The white box over the lower half was PVRTC, like the rest. The
+6 December photograph shows the full stadium, crowd, field and NEW HIGHSCORE. Its log section had always been clean
+-- no refusals, no incomplete framebuffers, 640x960 throughout -- which is exactly what a texture decoded wrong on
+the host looks like from the guest's side, and is why it sat unexplained for so long.
 
 **FIFA 14 — crashes before it creates a GL context.** Not a graphics bug. Update 80 added install-time diagnostics
 (binary slices, MinimumOSVersion, UIRequiredDeviceCapabilities) that have not been read yet. Deferred: likely a
@@ -153,6 +159,12 @@ have nothing to chain from. Wipeout 2 runs 1.6 Minsn/s at 650,000 blocks a secon
 exit at all, and if not, whether it was CF_NO_GOTO_TB or a branch leaving its block's page. Until that line exists,
 do not change anything here: the `NORETURN 81%` figure that looked like the answer counts gen_goto_tb's healthy
 path and its unhealthy one as the same thing.
+
+**PVRTC — the native passthrough is ours, and upstream does not do it.** Upstream decodes PVRTC on the CPU in
+every case, because no GL outside iOS has it. Our toggle hands it to the host compressed instead, and the
+per-context refusal that makes that safe was checking for a version string ANGLE never writes, so the emulated ES
+1.1 context kept PVRTC compressed and drew whole artworks white. Patch 0059. Before touching this again: the
+setting is off by default and should stay that way until a run with 0059 proves the refusal fires.
 
 ## Experimental, and why
 
@@ -238,6 +250,14 @@ Two rules that were learned the hard way and are worth keeping:
 2. **A dropped call must never be silent.** `[gles] UNHANDLED <name>` exists because Super Monkey Ball rendered as
    noise for days over one entry point that was being discarded without a word. An app that renders wrong looks
    exactly like an app that renders right until something says which call went nowhere.
+3. **A diagnostic that can be wrong will cost more than it saves.** `drawable mean rgb = 0,0,0` read a buffer the
+   present had stopped writing to, so for three updates it reported every drawable as black -- including apps that
+   were on the screen while it said so -- and it was in the evidence behind two wrong diagnoses. Patch 0061 fixed
+   the reading and made the no-reading case say so out loud. When a line in the log cannot be true, find out why
+   before trusting the ones next to it.
+4. **Check upstream before fixing anything you do not understand.** Patch 0049 and patch 0056 were both written
+   without reading what the code they changed was for, and both were wrong in a way the surrounding comments would
+   have prevented. Upstream decodes PVRTC on the CPU on purpose, and says so.
 
 On authorship: the emulator itself is not AI-written — see the note in [README.md](README.md). The port under
 `ios/`, including every patch in `ios/patches/qemu-ios`, was written with AI and tested by hand on a real device.
