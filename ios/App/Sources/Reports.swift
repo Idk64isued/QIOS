@@ -54,6 +54,9 @@ enum Reports {
         var deviceName: String?
         var deviceDetails: String?
         var screen: CGImage?
+        /// The running emulator, for the things only it can hand over -- today the decoder's audio tap.
+        /// Optional so every existing caller still compiles and a report without one is simply smaller.
+        var qemu: QemuRuntime?
     }
 
     /// The facts at the top of a report and a summary.
@@ -218,6 +221,16 @@ enum Reports {
         if let previous = previousSession {
             try? fm.copyItem(at: previous, to: work.appendingPathComponent("previous-" + previous.lastPathComponent))
         }
+        // The two ends of the sound chain, when there has been any sound. Written only then, so an ordinary report
+        // is the size it always was: what the AAC decoder produced, and what the mixer finally handed over. If the
+        // first is clean and the second is not, the fault is in guest memory, the guest's audio driver, the
+        // emulated codec or the mixer; if the first is already wrong, it is the decoder's setup.
+        if let wav = AudioPlayer.shared?.capturedMixerWAV() {
+            try? wav.write(to: work.appendingPathComponent("audio-out-of-the-mixer.wav"))
+        }
+        if let wav = context.qemu?.decodedAudioWAV() {
+            try? wav.write(to: work.appendingPathComponent("audio-out-of-the-decoder.wav"))
+        }
         if let screen = context.screen, let png = UIImage(cgImage: screen).pngData() {
             try? png.write(to: work.appendingPathComponent("screen.png"))
         }
@@ -327,6 +340,9 @@ struct ReportSheet: View {
     let deviceName: String?
     let deviceDetails: String?
     let screen: CGImage?
+    /// The running emulator, when there is one. Only the decoder's audio tap needs it, so every caller that does
+    /// not pass one still works and simply gets a report without that file.
+    var qemu: QemuRuntime?
     let onDismiss: () -> Void
 
     @State private var note = ""
@@ -393,7 +409,8 @@ struct ReportSheet: View {
     }
 
     private var context: Reports.Context {
-        Reports.Context(note: note, deviceName: deviceName, deviceDetails: deviceDetails, screen: screen)
+        Reports.Context(note: note, deviceName: deviceName, deviceDetails: deviceDetails, screen: screen,
+                        qemu: qemu)
     }
 
     private func shareReport() {

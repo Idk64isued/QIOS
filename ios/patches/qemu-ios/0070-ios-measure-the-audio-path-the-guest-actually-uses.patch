@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 11:20:00 -0700
+Subject: [PATCH] ios: measure the audio path the guest actually uses
+
+Patch 0058 was added to say where iPhone OS 2's audio stopped. It put its
+counters in amc_xfer_run, and amc_xfer_run only runs when the driver
+collects frames with engine 0 jobs. iPhone OS 2 does not.
+
+So in two music sessions with audible output and 378 ms buffered, the
+only [amc] lines in either report were the two one-shots:
+
+  [amc] the driver is feeding compressed audio to the decoder
+  [amc] parameter block 0x0c17 has form 7's three low bits ...
+
+and the transfer line has never appeared in any report ever taken. We
+measured a branch this guest never takes and read its silence as nothing
+happening.
+
+The path it does take is amc_decode_publish, writing each frame straight
+into its slot in guest memory. That is where the counting belongs.
+
+It also answers a question worth asking, now that the sound is audible
+and wrong. A frame goes into a slot of d->capacity bytes with the slot's
+sample count written beside it; when a frame is shorter than its slot the
+rest of that slot still holds the previous frame. A driver that plays the
+slot rather than the count would hear old audio spliced onto new, every
+frame, which is what crunchy sounds like. The line now says the frame's
+size and the slot's, so that is settled by a log rather than by argument
+-- alongside patch 0066's WAV of the same samples before they left.
+
+Once per slot size and then on powers of two.
+
+This is the fourth diagnostic in a week found to be measuring the wrong
+thing, after drawable readings that called every frame black, a speed
+figure wrong by thirty times, and two thirds of a run filed as I/O.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/ipod_touch_amc.c
++++ b/hw/arm/ipod_touch_amc.c
+@@ -901,6 +901,38 @@
+                             header, sizeof(header))) {
+         return;
+     }
++    /*
++     * What actually left the decoder, on the path this guest actually uses.
++     *
++     * Patch 0058 put its counters in amc_xfer_run, and amc_xfer_run only runs when the driver collects frames
++     * with engine 0 jobs. iPhone OS 2 does not, so that line has never once appeared in a report -- in two music
++     * sessions with audible output and 378 ms buffered, the only [amc] lines were the two one-shots. We measured
++     * a branch the guest never takes and read its silence as nothing happening.
++     *
++     * A frame goes into a slot of d->capacity bytes and the slot's sample count is written beside it. When a
++     * frame is shorter than its slot the rest of that slot is whatever the previous frame left there, so a
++     * driver that plays the slot rather than the count hears the old audio spliced onto the new -- which is what
++     * crunchy sounds like. Say both sizes, so that question is answered by the log rather than by argument.
++     */
++    {
++        static uint64_t published, short_frames;
++        static unsigned said_for_capacity;
++
++        published++;
++        if (bytes < d->capacity) {
++            short_frames++;
++        }
++        /* Once per slot size, then on powers of two: enough to see the shape, never enough to fill the log. */
++        if (said_for_capacity != d->capacity || !(published & (published - 1))) {
++            said_for_capacity = d->capacity;
++            fprintf(stderr, "[amc] published %" PRIu64 " frame(s) into %u-byte slots, %u buffers; this one is "
++                    "%u bytes (%u sample(s)), %s; %" PRIu64 " frame(s) so far were shorter than their slot; "
++                    "%s samples, %s\n",
++                    published, d->capacity, d->buffers, bytes, bytes / 2,
++                    bytes < d->capacity ? "SHORT -- the rest of the slot is the previous frame" : "a full slot",
++                    short_frames, wide ? "32-bit" : "16-bit", jobs ? "by job" : "on the decoder's completion");
++        }
++    }
+     d->cursor += bytes;
+     if (failed) {
+         d->error_reported = true;

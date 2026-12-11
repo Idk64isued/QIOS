@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 08:20:00 -0700
+Subject: [PATCH] ios: ask the driver instead of reading its version string
+
+Two ideas taken from Purplish (https://github.com/olliemunday/Purplish),
+which solves both of these more cleanly than this tree does. Written
+fresh rather than copied: Purplish is GPL-3 and this tree is GPL-2.
+
+1. Whether the host will draw compressed PVRTC.
+
+Everything here infers it -- from the GL version string, the renderer
+string, which context is asking. Patches 0049, 0059 and 0064 are each
+that inference being wrong in a different way, and 0049's test never
+matched at all for three updates while appearing to work.
+
+The driver answers directly if asked: upload one and read glGetError.
+GL_INVALID_ENUM on a texture's first level means the format itself is
+refused, so no texture will ever take it and there is no point asking
+again. Any other error is about that one texture and the next may be
+fine. The call that finds out costs one wasted upload, once.
+
+This does NOT replace the 2 bpp rule from patch 0065, and the two are not
+alternatives. The 2 bpp failure raises no error at all: ANGLE accepts
+those uploads and draws them black. Error detection cannot see that, and
+the format rule cannot see a driver that refuses everything. Different
+holes.
+
+2. How much memory the phone actually has left.
+
+GLES_MAX_GPU_BYTES is a constant, and a constant cannot know whether 320
+MiB is cautious or reckless on the phone in hand. Kitten Cat Simulator
+dies on it:
+
+  [gles] GL objects hold 318 MiB; 2097152 bytes more would pass the
+         320 MiB cap: GL_OUT_OF_MEMORY
+
+while the process sits at 1636 MB with the thermal state nominal. From
+inside there is no way to tell whether that is the phone's limit or ours
+being timid, and the difference decides whether the cap should move.
+os_proc_available_memory is iOS answering it: what is left before jetsam.
+The refusal now says so, and says which of the two it is.
+
+If a report comes back with hundreds of MiB still available at the
+moment of refusal, the cap is the bug and raising it is the fix.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -1129,6 +1129,24 @@
+  * forgets it); *old, if given, gets what that was. False, with nothing
+  * changed, when the total would pass GLES_MAX_GPU_BYTES: the caller fails the
+  * call with GL_OUT_OF_MEMORY instead of allocating. */
++/*
++ * MiB the OS would still let this process allocate, or -1 where it will not say.
++ *
++ * Our cap is a constant, and a constant cannot know whether 320 MiB is cautious or reckless on the phone in hand.
++ * Kitten Cat Simulator dies on it while the process sits at 1636 MB with the thermal state nominal, and from
++ * inside there is no way to tell whether that is the phone's limit or ours being timid. os_proc_available_memory
++ * is iOS answering the question directly: what is left before jetsam.
++ *
++ * Idea taken from Purplish (https://github.com/olliemunday/Purplish), which reports it on its own allocation
++ * failures. Written fresh here: Purplish is GPL-3 and this tree is GPL-2.
++ */
++#if defined(__APPLE__) && defined(GLES_HOST_EAGL)
++#include <os/proc.h>
++static int64_t gles_avail_mib(void) { return (int64_t)(os_proc_available_memory() >> 20); }
++#else
++static int64_t gles_avail_mib(void) { return -1; }
++#endif
++
+ static bool gles_charge(GHashTable *table, gpointer key, uint64_t bytes, uint64_t *old)
+ {
+     static uint64_t reported;   /* the largest total logged, in 64 MiB steps */
+@@ -1137,9 +1155,16 @@
+     if (old) *old = held;
+     if (!gles_budget_room(held, bytes)) {
+         if (gles_refuse("cap:gpu-memory")) {
++            int64_t avail = gles_avail_mib();
++
+             fprintf(stderr, "[gles] GL objects hold %" PRIu64 " MiB; %" PRIu64 " bytes more would pass the "
+-                    "%" PRIu64 " MiB cap: GL_OUT_OF_MEMORY\n", (gles_held_bytes + gles_buffer_bytes) >> 20,
++                    "%" PRIu64 " MiB cap: GL_OUT_OF_MEMORY", (gles_held_bytes + gles_buffer_bytes) >> 20,
+                     bytes - held, GLES_MAX_GPU_BYTES >> 20);
++            if (avail >= 0) {
++                fprintf(stderr, " -- iOS would still give this process %" PRId64 " MiB, so the cap is %s",
++                        avail, avail > 512 ? "ours, not the phone's" : "close to what the phone has left");
++            }
++            fprintf(stderr, "\n");
+         }
+         return false;
+     }
+@@ -3277,6 +3302,22 @@
+     return f == PVRTC_RGB_4BPP || f == PVRTC_RGBA_4BPP;
+ }
+ 
++/*
++ * Set once the host has refused a compressed upload outright: nothing is handed over compressed after that.
++ *
++ * Everything else here infers what the host will accept -- from its version string, its renderer string, which
++ * context asked. Patches 0049, 0059 and 0064 are all that inference being wrong in a different way, and 0049's
++ * version test never matched at all for three updates while appearing to work.
++ *
++ * The driver will answer the question directly if asked: upload one and read glGetError. GL_INVALID_ENUM on a
++ * texture's first level means the format itself is refused and no texture will ever take it, so stop offering.
++ *
++ * Idea taken from Purplish (https://github.com/olliemunday/Purplish), which does exactly this. Written fresh:
++ * Purplish is GPL-3 and this tree is GPL-2. It does not replace the 2 bpp rule above, because that failure
++ * raises no error at all -- ANGLE accepts those uploads and draws them black. The two cover different holes.
++ */
++static bool gles_pvrtc_host_refused;
++
+ static bool gles_is_paletted(uint32_t f)
+ {
+     return f >= GLES_PALETTE_FIRST && f <= GLES_PALETTE_LAST;
+@@ -3372,6 +3413,9 @@
+      *
+      * Said once per group rather than per upload.
+      */
++    if (gles_pvrtc_host_refused) {
++        return false;
++    }
+     if (gh.group && gh.group->had_es1) {
+         static const GLESGroup *said;
+         if (said != gh.group) {
+@@ -6120,7 +6164,18 @@
+                 gles_charge(gles_tex_charge.table, gles_tex_charge.key, gles_tex_charge.old, NULL);
+                 gles_tex_charge.table = NULL;
+             }
+-            if (gles_refuse("pvrtc:native-refused:0x%x", error)) {
++            /*
++             * GL_INVALID_ENUM on a texture's FIRST level is the driver saying it does not know this format at
++             * all, so no texture will ever take it and there is nothing to be gained by asking again. Any other
++             * error is about this texture -- a size the driver dislikes, or memory -- and the next one may be
++             * fine. (Purplish's distinction; see gles_pvrtc_host_refused.)
++             */
++            if (error == GL_INVALID_ENUM && level == 0 && !replace && !gles_pvrtc_host_refused) {
++                gles_pvrtc_host_refused = true;
++                fprintf(stderr, "[gles] the host GL does not know compressed PVRTC (format 0x%x refused with "
++                        "GL_INVALID_ENUM on a %ux%u level 0): decoding every PVRTC upload from here on, and not "
++                        "asking again\n", format, w, h);
++            } else if (gles_refuse("pvrtc:native-refused:0x%x", error)) {
+                 fprintf(stderr, "[gles] the host GL would not take a %ux%u PVRTC level (0x%x); decoding it "
+                         "instead, as before\n", w, h, error);
+             }

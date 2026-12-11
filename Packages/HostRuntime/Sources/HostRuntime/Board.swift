@@ -100,7 +100,7 @@ public enum Board: String, Sendable, CaseIterable, Codable {
                 productType: "iPhone1,1",
                 marketingName: "iPhone",
                 abbreviatedName: "iPhone 2G",
-                art: art("shell-iphone2g", nil, (383, 729), (33, 130, 320, 480), home: 70, inset: 34, ppi: 163)
+                art: art("shell-iphone2g", "M68", (383, 729), (33, 130, 320, 480), home: 70, inset: 34, ppi: 163)
             )
         case .n72:
             return Facts(

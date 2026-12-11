@@ -1114,7 +1114,10 @@ struct EmulatorScreen: View {
         .sheet(item: $shareItem) { item in ActivityView(items: [item.url]) }
         .sheet(isPresented: $showConsole) { ConsoleView { showConsole = false } }
         .sheet(isPresented: $showDeviceReport) {
-            ReportSheet(deviceName: device.name, deviceDetails: device.subtitle, screen: reportScreen) {
+            // The device report is the one taken while a guest is running, so it is the one that can carry the
+            // decoder's audio tap.
+            ReportSheet(deviceName: device.name, deviceDetails: device.subtitle, screen: reportScreen,
+                        qemu: emulator.qemu) {
                 showDeviceReport = false
             }
         }

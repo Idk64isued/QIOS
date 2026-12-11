@@ -36,6 +36,18 @@ typing largely was not.
 
 Nothing here is a claim to have written the emulator. It is a claim to have gotten it onto a phone.
 
+Two ideas in `ios/patches/qemu-ios/0072` came from [Purplish](https://github.com/olliemunday/Purplish) by Ollie
+Munday, which runs iPhone OS 1 to iOS 8 on a modern iPhone and is further along than this is: asking the driver
+whether it will draw compressed PVRTC rather than inferring it from a version string, and asking iOS how much
+memory the process has left rather than trusting a constant. Purplish is GPL-3 and this tree is GPL-2, so none of
+its code is here — the ideas are credited and the implementations are this tree's own. Its GLES bridge descends
+from the same LightTouchMac code, which is how the two came to be solving the same problems.
+
+The iPhone 2G's 3D device (`Models/M68.usdz`) is Purplish's model, which is Sketcher's
+["IPhone 1"](https://skfb.ly/pnDSq) under [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/) as Ollie Munday
+adapted it. CC BY asks for credit, not for the licence, so it travels where GPL-3 code cannot: it is converted to
+this tree's model conventions and credited in `Models/M68-CREDITS.txt`.
+
 ## Install into your fork
 Run `import.sh` inside a clone of this repo (see the top of the script): it adds the LightTouchMac source plus `ios/` and `.github/`. Keep the repository **private**; the upstream README is kept as `UPSTREAM-README.md`.
 

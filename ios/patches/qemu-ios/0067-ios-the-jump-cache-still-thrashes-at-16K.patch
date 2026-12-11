@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 08:40:00 -0700
+Subject: [PATCH] ios: the jump cache still thrashes at 16K
+
+Patch 0057 was added to find out why "nothing to chain from" sat at 93%,
+on the assumption that something was wrong with block chaining. Nothing
+is. That number is the jump cache missing.
+
+A block leaves by a patched direct jump or through the jump cache, and
+neither returns to the main loop. A cache miss does, and it arrives with
+no block to chain from, because an indirect jump has no patchable slot.
+So "nothing to chain from" counts misses, and the two are the same size:
+
+  568 seconds, six games, 7 December
+
+    lookups 5,226,640,384   (9.2 M/s)
+    jc-miss   319,950,033   = 6.1%
+      empty slot (cold)      96,541,223    30% of misses
+      another pc in the slot 223,459,567   70% of misses
+
+    loop dispatches 177,969,396
+    misses/dispatches 1.80
+
+Seven misses in ten are a slot holding a different pc rather than a cold
+one. That is contention, which a bigger cache fixes, and it is worth
+fixing because each one costs a trip round the loop.
+
+16K -> 32K. TB_JMP_CACHE_BITS / 2 stays at 7, so TB_JMP_PAGE_BITS, the
+page-clear granularity and tb_jmp_cache_clear_page are untouched; only
+the page groups go from 128 to 256. Every index of a saturated synthetic
+working set was hashed at 14, 15 and 16 bits: in range at all three, with
+the share of entries sharing a slot falling 98.5% -> 89.0% -> 67.6%.
+
+One bank per vCPU and these guests are single core, so the cost is 6 MiB
+against a process that sits at 1636 MB. 16 bits would halve contention
+again for 24 MiB, but it moves TB_JMP_PAGE_BITS to 8 and the clear
+granularity with it, which is a different question.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -13,12 +13,33 @@
+ #include "exec/cpu-common.h"
+ 
+ /*
+- * 16K entries (128 page groups of 128 under softmmu) per address space. An
++ * 32K entries (256 page groups of 128 under softmmu) per address space. An
+  * iOS app's indirect-branch working set (objc_msgSend, UIKit, the app)
+- * thrashes upstream's 4K.
++ * thrashes upstream's 4K, and measurably still thrashes 16K.
++ *
++ * From the 7 December session, 568 seconds across six games:
++ *
++ *   lookups 5,226,640,384 (9.2 M/s)   jc-miss 319,950,033 = 6.1%
++ *     empty slot (cold)    96,541,223   30% of the misses
++ *     another pc in it    223,459,567   70% of the misses
++ *
++ * Seven misses in ten are a slot that holds a different pc, not a cold one, which is contention rather than a
++ * working set arriving for the first time -- the thing a bigger cache fixes. It is worth fixing because a miss is
++ * not merely slow: it is what sends execution back round the main loop, and the two figures are the same size
++ * (320M misses against 178M loop dispatches in the same window). Everything else, 9.2 M/s of it, flows through
++ * here and never touches the loop at all.
++ *
++ * Doubling keeps TB_JMP_CACHE_BITS / 2 at 7, so TB_JMP_PAGE_BITS, the page-clear granularity and
++ * tb_jmp_cache_clear_page are all unchanged; only the number of page groups goes from 128 to 256. Hashing every
++ * index of a saturated synthetic working set at 14, 15 and 16 bits stays in range at each, and the share of
++ * entries sharing a slot falls 98.5% -> 89.0% -> 67.6%.
++ *
++ * The cost is one bank per vCPU, and these guests are single core: 6 MiB against a process that sits at 1636 MB.
++ * 16 bits would halve contention again for 24 MiB, but it also moves TB_JMP_PAGE_BITS to 8 and with it the clear
++ * granularity, so it is a separate question from this one.
+  */
+ #ifndef TB_JMP_CACHE_BITS
+-#define TB_JMP_CACHE_BITS 14
++#define TB_JMP_CACHE_BITS 15
+ #endif
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 

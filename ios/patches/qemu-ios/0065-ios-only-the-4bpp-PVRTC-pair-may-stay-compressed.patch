@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 09:55:00 -0700
+Subject: [PATCH] ios: only the 4bpp PVRTC pair may stay compressed
+
+With "Keep textures compressed" on, the 7 December session sorts itself
+perfectly by one variable:
+
+  app              2 bpp   4 bpp   drawable mean rgb   what it drew
+  Office Jerk          0     354   107,107,108 ...     correct
+  Shadowgun            0      74   37,32,24 ...        correct
+  NFL Pro 2013        17       7   5,7,10              very dark
+  Infinity Blade      80      35   0,0,0               black
+
+The more 2 bpp a game uses, the less of it appears. The two that use none
+are correct. The one that is 70% 2 bpp is entirely black.
+
+No GL error is raised anywhere in the run, and the byte counts are right
+on our side for both widths -- a 64x64 is logged as 1024 bytes at 2 bpp
+and 2048 at 4 bpp, which is what the formats say, and gles_is_pvrtc
+spans the right four enums. So whatever is wrong is past
+glCompressedTexImage2D and the only lever on this side is which formats
+are handed over at all.
+
+So: 0x8C00 and 0x8C02 may stay compressed, 0x8C01 and 0x8C03 are decoded
+however the setting is left. The format joins the level-0 decision, so a
+2 bpp chain decodes from level 0 down rather than splitting.
+
+The saving survives nearly whole, because the catalogue is mostly 4 bpp.
+Kitten Cat Simulator, the app this was wanted for -- 357 textures,
+1136 MiB decoded against a 320 MiB cap, 568 MiB even at 16 bits a pixel
+-- is 4 bpp for every single one, so it keeps the full benefit. Office
+Jerk and Shadowgun keep theirs untouched. Infinity Blade and NFL Pro 2013
+lose it for their 2 bpp artwork and get a picture instead.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -3243,6 +3243,30 @@
+     return f >= PVRTC_RGB_4BPP && f <= PVRTC_RGBA_2BPP;
+ }
+ 
++/*
++ * Whether this PVRTC format may be handed to the host still compressed.
++ *
++ * Only the 4-bits-a-texel pair may. The 2 bpp pair is decoded here however the setting is left, because the host
++ * takes it without complaint and then does not draw it. From the 7 December session, with the setting on:
++ *
++ *     app              2 bpp   4 bpp   what it drew
++ *     Office Jerk          0     354   correct
++ *     Shadowgun            0      74   correct
++ *     NFL Pro 2013        17       7   very dark (drawable mean 5,7,10)
++ *     Infinity Blade      80      35   black (drawable mean 0,0,0)
++ *
++ * Perfectly ordered by the share of 2 bpp, with no GL error raised anywhere and the byte counts correct on our
++ * side for both -- a 64x64 at 2 bpp is logged as 1024 bytes and at 4 bpp as 2048, which is what the formats say.
++ * Whatever is wrong is past glCompressedTexImage2D, and the one lever here is which formats we hand over.
++ *
++ * The saving survives this almost intact: the catalogue is overwhelmingly 4 bpp, and the app this was wanted for
++ * -- Kitten Cat Simulator, 357 textures, 1136 MiB decoded against a 320 MiB cap -- is 4 bpp for every one of them.
++ */
++static bool gles_pvrtc_host_draws(uint32_t f)
++{
++    return f == PVRTC_RGB_4BPP || f == PVRTC_RGBA_4BPP;
++}
++
+ static bool gles_is_paletted(uint32_t f)
+ {
+     return f >= GLES_PALETTE_FIRST && f <= GLES_PALETTE_LAST;
+@@ -6045,14 +6069,17 @@
+     if (face) {
+         /* A cube face has no record of its own (only GL_TEXTURE_2D is tracked), and the answer is the same for
+          * every face of every texture, so each decides for itself and they agree. */
+-        chain_native = gles_pvrtc_native();
++        chain_native = gles_pvrtc_native() && gles_pvrtc_host_draws(format);
+     } else if (level == 0 && !replace) {
+-        chain_native = gles_pvrtc_native();     /* a fresh level 0 decides for the whole chain */
++        /* A fresh level 0 decides for the whole chain, and the format is part of that decision: every level of
++         * one texture carries the same internalformat, so a 2 bpp chain is decoded from level 0 down. */
++        chain_native = gles_pvrtc_native() && gles_pvrtc_host_draws(format);
+     } else {
+         GLESPVRTC *known = gles_pvrtc_texture(false);
+         chain_native = known && known->native;  /* every later level follows it */
+     }
+-    if (src && size == standard && chain_native && gles_pvrtc_native()) {
++    if (src && size == standard && chain_native && gles_pvrtc_native()
++        && gles_pvrtc_host_draws(format)) {
+         if (gles_charge_texture(target, level, size)) {
+             GLenum error;
+ 

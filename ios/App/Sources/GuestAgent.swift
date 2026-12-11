@@ -172,6 +172,84 @@ final class GuestAgent: ObservableObject {
         }
 
         await claimBootIfFresh()
+        await lookAround()
+    }
+
+    /// Looked at once a session, logged, and nothing else.
+    private var lookedAround = false
+
+    /*
+     * What is actually on this device at the handful of paths that decide how the network side would have to be
+     * built. Written because the alternative was guessing: Purplish gets Weather, Stocks and Maps working on a
+     * dead-endpoint iOS by seeding root certificates and standing a server in front of the old hosts, and before
+     * any of that is worth writing here it is worth knowing whether this guest keeps those hosts in a file we
+     * already know how to write.
+     *
+     * Four reads, once, all small. The trust store is only sized, never fetched: it is a database and the point
+     * is whether it exists, not what is in it.
+     */
+    private func lookAround() async {
+        guard !lookedAround, ops.contains("get") else { return }
+        lookedAround = true
+
+        if let hosts = await getFile("/etc/hosts"), let text = String(data: hosts, encoding: .utf8) {
+            let real = text.components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("#") && !$0.contains("localhost") && !$0.hasPrefix("::1") }
+            log("Guest /etc/hosts: \(hosts.count) bytes, \(real.count) entry(ies) beyond localhost")
+        } else {
+            log("Guest /etc/hosts: not read")
+        }
+
+        let geo = "/var/mobile/Library/Caches/GeoServices/networkDefaults.plist"
+        if let data = await getFile(geo) {
+            if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                let hosts = Self.hostnames(in: plist).sorted()
+                log("GeoServices networkDefaults.plist: \(data.count) bytes, keys \(plist.keys.sorted().joined(separator: ", "))")
+                if !hosts.isEmpty { log("GeoServices hosts named in it: \(hosts.joined(separator: ", "))") }
+            } else {
+                log("GeoServices networkDefaults.plist: \(data.count) bytes, not a plist this app can read")
+            }
+        } else {
+            log("GeoServices networkDefaults.plist: not there (or not read)")
+        }
+
+        if hasShell {
+            for store in ["/private/var/Keychains", "/System/Library/Security/Certificates.bundle/Contents/Resources"] {
+                let entries = await listDirectory(store)
+                let trust = entries.filter { $0.name.lowercased().contains("trust") || $0.name.hasSuffix(".sqlite3") }
+                if !trust.isEmpty {
+                    let said = trust.map { "\($0.name) \($0.size)B" }.joined(separator: ", ")
+                    log("Trust store in \(store): \(said)")
+                }
+            }
+        }
+
+        for manifest in ["/var/mobile/Media/Downloads/manifest.plist", "/var/mobile/Media/Downloads/manifest"] {
+            if let data = await getFile(manifest) {
+                log("Downloads manifest \(manifest): \(data.count) bytes")
+            }
+        }
+    }
+
+    /// Every string anywhere in a plist that looks like a host name, for the line above.
+    nonisolated static func hostnames(in value: Any) -> Set<String> {
+        switch value {
+        case let text as String:
+            let bare = text.replacingOccurrences(of: "https://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
+            let host = bare.components(separatedBy: "/").first ?? ""
+            let looksLikeAHost = host.contains(".") && !host.contains(" ")
+                && host.rangeOfCharacter(from: CharacterSet.letters) != nil
+                && host.components(separatedBy: ".").count >= 2
+            return looksLikeAHost ? [host] : []
+        case let list as [Any]:
+            return list.reduce(into: Set<String>()) { $0.formUnion(Self.hostnames(in: $1)) }
+        case let dict as [String: Any]:
+            return dict.values.reduce(into: Set<String>()) { $0.formUnion(Self.hostnames(in: $1)) }
+        default:
+            return []
+        }
     }
 
     // MARK: - Connect to iTunes

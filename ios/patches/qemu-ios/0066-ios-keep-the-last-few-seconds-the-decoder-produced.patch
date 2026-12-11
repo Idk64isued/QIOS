@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 10:10:00 -0700
+Subject: [PATCH] ios: keep the last few seconds the decoder produced
+
+iPhone OS 2 music decodes cleanly -- one failure in a five-minute run,
+one dry spell in three hundred seconds, no starvation worth the name --
+and still sounds crunchy. "Crunchy" is the signature of quantisation or a
+format mismatch, not of dropouts, so the fault is in what the samples
+ARE, not when they arrive.
+
+Nothing between this decoder and the speaker says anything. The PCM
+crosses guest memory, the guest's own audio driver, the emulated codec
+and QEMU's mixer before the host ever sees it, and every one of those can
+mangle it silently. The conversion here is correct -- planar to
+interleaved, float clamped, S16P and S32P handled, rate and channel count
+checked against the parameter block -- which only narrows it to
+everything downstream.
+
+So keep the last ten seconds in a ring and hand it out: 1.76 MB,
+allocated on the first decode and never again. The app pairs it with what
+the mixer finally produced, which it already has, and writes both into a
+report as WAVs. Whichever end is already wrong says which half of the
+chain to open up -- and unlike every other diagnostic in this tree, the
+answer can be listened to rather than inferred.
+
+API minor version 4 -> 5. The ring and the WAV header were mirrored in
+Python and checked: oldest-first, most recent window kept, a caller
+buffer smaller than the ring gets the newest, nothing uninitialised ever
+read, and the header parses as 16-bit PCM at the right rate and channel
+count with the samples intact.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/ipod_touch_amc.c
++++ b/hw/arm/ipod_touch_amc.c
+@@ -425,6 +425,67 @@
+ static char amc_dma_detail[160];
+ /* What the AMC moved; the comment above amc_xfer_run says why these exist. */
+ static uint64_t amc_pcm_bytes, amc_xfers_done, amc_to_port, amc_to_memory;
++
++/*
++ * The last few seconds of decoded PCM, so the sound itself can be looked at rather than described.
++ *
++ * iPhone OS 2 music decodes cleanly now -- one failure in a five-minute run, no starvation worth the name, one dry
++ * spell in three hundred seconds -- and still sounds wrong. "Crunchy" is the signature of quantisation or a format
++ * mismatch, not of dropouts, and nothing between this decoder and the speaker is instrumented: the PCM goes to
++ * guest memory, through the guest's own audio driver, through the emulated codec, into QEMU's mixer, and out to
++ * the host. Any stage can mangle it and every stage is silent.
++ *
++ * This is the first of two taps. It holds what came OUT OF THE DECODER, before any of that. Compared against what
++ * the mixer finally produces, it says which half of the chain to look at -- and unlike every other diagnostic
++ * here, the answer can be examined directly rather than inferred.
++ *
++ * A ring, so it is always the most recent few seconds and never grows: ten seconds of 44100 Hz stereo S16 is
++ * 1.76 MB, allocated on the first decode and never again.
++ */
++#define AMC_TAP_BYTES (44100 * 2 * 2 * 10)
++static uint8_t *amc_tap;
++static size_t amc_tap_used, amc_tap_head;
++static uint32_t amc_tap_rate, amc_tap_channels;
++
++static void amc_tap_write(const uint8_t *pcm, size_t len, uint32_t rate, uint32_t channels)
++{
++    if (!amc_tap) {
++        amc_tap = g_try_malloc0(AMC_TAP_BYTES);
++        if (!amc_tap) {
++            return;
++        }
++    }
++    amc_tap_rate = rate;
++    amc_tap_channels = channels;
++    for (size_t i = 0; i < len; i++) {
++        amc_tap[amc_tap_head] = pcm[i];
++        amc_tap_head = (amc_tap_head + 1) % AMC_TAP_BYTES;
++    }
++    amc_tap_used = MIN(amc_tap_used + len, (size_t)AMC_TAP_BYTES);
++}
++
++/*
++ * Hands the tap over oldest-first, so the caller can write it straight out as a WAV.
++ *
++ * Returns the bytes copied. The frames are interleaved S16 little-endian, which is what the decode loop writes.
++ */
++size_t amc_decoded_tap(uint8_t *out, size_t cap, uint32_t *rate, uint32_t *channels)
++{
++    if (rate) *rate = amc_tap_rate;
++    if (channels) *channels = amc_tap_channels;
++    if (!out || !cap || !amc_tap || !amc_tap_used) {
++        return 0;
++    }
++    size_t n = MIN(cap, amc_tap_used);
++    /* The oldest byte still held: head is where the next write goes. */
++    size_t start = (amc_tap_head + AMC_TAP_BYTES - amc_tap_used) % AMC_TAP_BYTES;
++    size_t skip = amc_tap_used - n;            /* if the caller's buffer is smaller, give it the newest */
++    start = (start + skip) % AMC_TAP_BYTES;
++    for (size_t i = 0; i < n; i++) {
++        out[i] = amc_tap[(start + i) % AMC_TAP_BYTES];
++    }
++    return n;
++}
+ static bool amc_fed;
+ /*
+  * And where. The reason string covers the DMA walk, but everything past it --
+@@ -696,6 +757,8 @@
+         g_queue_push_tail(&d->output_sizes,
+             GUINT_TO_POINTER(frame->nb_samples * channels * 2));
+         amc_pcm_bytes += (uint64_t)frame->nb_samples * channels * 2;
++        amc_tap_write(d->pcm->data + offset, (size_t)frame->nb_samples * channels * 2,
++                      frame->sample_rate, channels);
+         av_frame_unref(frame);
+     }
+     if (err == AVERROR(EAGAIN)) {
+--- a/contrib/macos-app/qemu-macos-extras.c
++++ b/contrib/macos-app/qemu-macos-extras.c
+@@ -792,6 +792,23 @@
+     if (buffers) *buffers = b;
+ }
+ 
++/*
++ * hw/arm/ipod_touch_amc.c: the last few seconds the AAC decoder produced, interleaved S16 little-endian.
++ *
++ * The first of two taps on the sound. The other end -- what the mixer finally hands the host -- the app already
++ * has, so between them they say which half of the chain turns clean music into something crunchy.
++ */
++extern size_t amc_decoded_tap(uint8_t *out, size_t cap, uint32_t *rate, uint32_t *channels);
++size_t qemu_ios_amc_decoded_pcm(uint8_t *out, size_t cap, uint32_t *rate, uint32_t *channels)
++{
++    if (rate) *rate = 0;
++    if (channels) *channels = 0;
++    if (!qemu_ios_ui_ready()) {
++        return 0;
++    }
++    return amc_decoded_tap(out, cap, rate, channels);
++}
++
+ /* hw/arm/guest-package.c; its own lock, so no BQL or ready check needed. */
+ extern bool guest_pkg_last_report(int64_t *serial, int32_t *result);
+ extern int32_t guest_pkg_gles_protocol(int64_t *serial);
+--- a/contrib/macos-app/qemu-macos-extras.h
++++ b/contrib/macos-app/qemu-macos-extras.h
+@@ -120,13 +120,20 @@
+  * grown somewhere else, where lowering the cap only makes the guest draw worse and fixes nothing.
+  */
+ void qemu_ios_gl_memory(uint64_t *objects, uint64_t *buffers);
++
++/*
++ * Copies out the last few seconds the AAC decoder produced, oldest first, and reports the rate and channel count
++ * it was decoded at. Returns the bytes copied; 0 when nothing has been decoded. Interleaved S16 little-endian,
++ * so the caller can put a WAV header on it and listen.
++ */
++size_t qemu_ios_amc_decoded_pcm(uint8_t *out, size_t cap, uint32_t *rate, uint32_t *channels);
+ /* Loaded Mach-O UUID; NULL if unavailable. */
+ const char *qemu_ios_build_id(void);
+ 
+ /* This C API's version, major << 16 | minor. A minor bump only adds entry points;
+  * a major bump removes or changes one, and a host built for another major refuses
+  * the dylib. */
+-#define QEMU_IOS_API_VERSION ((2u << 16) | 4u)
++#define QEMU_IOS_API_VERSION ((2u << 16) | 5u)
+ uint32_t qemu_ios_api_version(void);
+ 
+ /* Machine controls. */

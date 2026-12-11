@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 11:35:00 -0700
+Subject: [PATCH] ios: count the frame's draws for the frame
+
+  [gles] 1080 frames; ... draws since last: 988 arrays / 38 elements
+         (1026 to the drawable, 0 offscreen)
+  [gles] offscreen fb 1 after 2 draws -> mean rgba 121,117,101,255
+  [gles] offscreen fb 2 after 2 draws -> mean rgba 73,75,77,255
+  [gles] offscreen fb 3 after 4 draws -> mean rgba 86,84,73,255
+
+Zero offscreen draws, and three offscreen framebuffers reporting their
+draws, in the same stretch of log.
+
+draws_drawable and draws_offscreen were fields of GLESHost, and gh is
+whichever context is current, so the 60-frame line reported the
+PRESENTING context's draws under a heading that reads as the frame's. In
+an app with one context those are the same thing. Office Jerk has four,
+and its offscreen work belongs to a context that is not the one
+presenting, so the line said zero while the lines under it said
+otherwise.
+
+Process-wide, which is what the heading claims. The per-framebuffer
+counter stays per context, because that one really is about a context's
+own framebuffer.
+
+Fifth in a week, and the mildest: drawable readings that called every
+frame black, a speed figure wrong by thirty times, two thirds of a run
+filed as I/O, audio counters on a branch this guest never takes, and now
+two statements of the same fact contradicting each other three feet
+apart in the same log.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -865,7 +865,6 @@
+      * drawing" has two completely different causes -- geometry going to an
+      * offscreen target that is never sampled back, or no geometry at all --
+      * and the frame counter alone cannot tell them apart. */
+-    uint64_t draws_drawable, draws_offscreen;
+     bool depth_cleared_this_frame;
+     /* Visibility state captured at the FIRST draw of the frame, not at present.
+      * Sampling at present catches whatever was drawn last -- typically a 2D
+@@ -884,7 +883,6 @@
+     /* Draws made into the currently bound offscreen target, so its result can
+      * be sampled when the guest binds away from it. */
+     unsigned offscreen_draws_here;
+-    uint64_t last_report_drawable, last_report_offscreen;
+     uint64_t presents;
+ 
+     /* Split by call, and reported per burst of frames. "The scene is empty"
+@@ -1088,6 +1086,18 @@
+ static GLESHost *gh_current = &gh_legacy;
+ #define gh (*gh_current)
+ 
++/*
++ * Draws this frame, counted for the whole process rather than per context.
++ *
++ * These were fields of GLESHost, and gh is whichever context is current, so the 60-frame line reported the
++ * PRESENTING context's draws under a heading that reads as the frame's. An app with more than one context --
++ * Office Jerk has four -- therefore printed "(1026 to the drawable, 0 offscreen)" in the same stretch of log as
++ * a dozen "offscreen fb N after M draws" lines, because the offscreen work belonged to a context that was not
++ * the one presenting. Two statements of the same fact, contradicting each other, three feet apart.
++ */
++static uint64_t gles_draws_drawable, gles_draws_offscreen;
++static uint64_t gles_last_report_drawable, gles_last_report_offscreen;
++
+ 
+ /* ---------------------------------------------------------- GPU memory ----
+  *
+@@ -4029,9 +4039,9 @@
+     uint64_t t0;
+ 
+     if (gles_is_drawable(gh.bound_framebuffer)) {
+-        gh.draws_drawable++;
++        gles_draws_drawable++;
+     } else {
+-        gh.draws_offscreen++;
++        gles_draws_offscreen++;
+         gh.offscreen_draws_here++;
+         /*
+          * Offscreen draws are few and decide a whole texture, so each one is
+@@ -4040,7 +4050,7 @@
+          * multiplying itself away (color or blend), and only the per-draw
+          * state says which.
+          */
+-        if (gh.draws_offscreen <= 16 && gles_fixed_host()) {
++        if (gles_draws_offscreen <= 16 && gles_fixed_host()) {
+             GLint tex = 0, sb = 0, db = 0;
+             GLfloat col[4] = { 0, 0, 0, 0 };
+ 
+@@ -5170,10 +5180,10 @@
+             gh.presents, dt, dt ? 60000.0 / (double)dt : 0.0,
+             gh.draw_arrays - gh.last_report_arrays,
+             gh.draw_elements - gh.last_report_elements,
+-            gh.draws_drawable - gh.last_report_drawable,
+-            gh.draws_offscreen - gh.last_report_offscreen);
+-    gh.last_report_drawable = gh.draws_drawable;
+-    gh.last_report_offscreen = gh.draws_offscreen;
++            gles_draws_drawable - gles_last_report_drawable,
++            gles_draws_offscreen - gles_last_report_offscreen);
++    gles_last_report_drawable = gles_draws_drawable;
++    gles_last_report_offscreen = gles_draws_offscreen;
+     gles_report_visibility();
+     {
+         /*

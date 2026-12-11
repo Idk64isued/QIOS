@@ -3,6 +3,279 @@
 Halcyon (formerly Light Touch for iOS / QIOS), newest first. Each update is named for its commit. "Added", "Fixed" and "Removed" say
 what changed for someone using the app; the patch numbers are the emulator changes in `ios/patches/qemu-ios`.
 
+## Halcyon 10.6.1
+
+### Three Purplish logs, read end to end, and what came back from them
+
+Their iPhone OS 2.2.1 log, their iOS 6.1.3 boot, and an iOS 6 session with a game installed and running.
+Everything found is written up in `ios/notes/purplish-ios2-findings.md`; what changed in code is below.
+
+**The installer now writes `iTunesMetadata.plist`.** On iPhone OS 2.2.1 there is no `installd` at all --
+`itunesstored` is the installer -- and it opens exactly that file, per container, and gets "No such file or
+directory", three times out of three. We have never written it. On iOS 6 every built-in `/Applications/<App>.app`
+is probed for one as well, 58 opens in a single boot. Which keys are read is not known, so the file carries the
+small set a real one always has, taken from the bundle rather than invented; identifiers we would have had to make
+up are left out. It is a file that did not exist before, so the worst case is the one we already have.
+
+**The charger now says something when it changes without a cable edge (patch 0073).** Their log settles how the
+battery reaches the screen: thirteen processes on the iPhone 4 hold `IOGeneralInterest` on
+`AppleD1815PMUPowerSource`, SpringBoard among them, and the same shape appears on 2.2.1 with its own PMU. The
+lock screen's charge art is drawn because something **told** SpringBoard. We already raise the PMU's charger0
+vector on a cable edge -- but `ipad1_battery_update` set the LTC4099's charge bits and the gauge's and raised
+nothing, so a change with no cable behind it (the port's grant going away, the battery filling) left the power
+source publishing whatever it last read. That is the shape of "the charger fix shows nothing on 4.3.5": the state
+was set and never announced. Unverified on a device; what is verified is that it applies clean, that the
+transition is computed once instead of three times, and that a fresh machine raises nothing.
+
+**The agent looks around once a session and says what it found.** Four small reads -- `/etc/hosts`, GeoServices'
+`networkDefaults.plist`, the trust store locations, the Downloads manifest -- logged and nothing else. This is
+here instead of a networking layer. Purplish gets Weather, Stocks and Maps working on a dead-endpoint iOS by
+seeding 151 root certificates and standing a server in front of the old hosts, and before any of that is worth
+writing here it is worth knowing whether this guest keeps those hosts in a plist we already know how to write.
+The answer arrives in the next report rather than from a guess.
+
+### Two corrections, both to things said earlier in the day
+
+**The PVRTC finding was not new, and ROADMAP.md was the thing that was wrong.** Their log line
+`[gles-pvrtc] ES3 host context has GL_IMG_texture_compression_pvrtc: PVRTC stays compressed` was reported here as
+overturning what we believed. It is quoted *in our own `gles-host.c`*, beside the comment that says Purplish
+"keeps PVRTC compressed and renders Wipeout 2 correctly", and patch 0059 already acts on it by refusing the
+emulated ES 1.1 context by version **number** rather than by the "ES-CM" phrase ANGLE writes in some builds and
+not others. What had gone stale was ROADMAP.md, which still said they decode on the CPU. Fixed there. The same
+check also retired a planned patch: we already print `[gles-angle] context api=%u renderer=%s version=%s`, the
+very line their log was being read for.
+
+**The graphics-memory cap does not need a code change, and lowering it was deliberate.** 320 MiB was reported
+here as something to raise because Purplish runs at 4096. Reading patch 0034's own reasoning: it was lowered
+*from* 512 because this process also holds the guest's RAM and the JIT's code cache, update 84 measured 2.07 GB,
+and the frame rate collapsed to zero. The knob is already in Settings -> Graphics memory, and it already offers
+**768**, which is above the ~568 MiB Kitten Cat needs with smaller textures on. That is a test to run tonight,
+not a patch to write.
+
+### Fixed: the audio tap did a modulo per sample on the path that feeds the speaker
+
+10.6.1's mixer tap copied samples into its ring one at a time, two modulo operations each, inside the lock the
+audio path holds -- roughly 88,000 iterations a second, added to the one path we are instrumenting *because of a
+sound problem*. Now two block copies. Byte-for-byte the same ring, head included, checked against the old
+implementation over 20,000 random runs covering every wrap case.
+
+### The iPhone 2G has a 3D device now, and it came from Purplish's credits file rather than its code
+
+View › 3D has shown a photo for the original iPhone since the feature shipped, because no model was bundled for
+`m68ap`. Purplish has one, and the reason it can be used is in its `3d/iphone2g/credits.txt`: the model is
+Sketcher's ["IPhone 1"](https://skfb.ly/pnDSq) under **CC BY 4.0**, which asks for attribution and nothing else.
+That is not GPL-3, so the thing that blocks their source code does not block this. Their iPhone 4 model has no
+credits file and no stated licence, so it is not here.
+
+Their conventions are not ours: Z-up with the screen facing -Y, 23.70 mm to the unit, the body centred on the
+origin, nodes named `display` / `home_button` / `lock_button` / `volume_up` / `volume_down`. The five models
+already in `Models/` are Y-up with the screen facing +Z, in metres, with the **display** centred on the origin,
+every transform baked into the geometry, and nodes named `Display` / `HomeButton` / `SleepWakeButton` /
+`VolumeUpButton` / `VolumeDownButton`. So the model was turned, scaled, flattened, re-centred and renamed to match
+what `Model3D.swift` looks up.
+
+Two things were checked against the shipped models rather than assumed, because a wrong guess here renders
+upside-down rather than failing:
+
+- **The display's UVs.** `N72.usdz` puts uv (0,0) at the quad's bottom-left corner and (1,1) at its top-right.
+  After the turn, Purplish's quad lands on exactly that mapping, so the UVs are untouched. The screen is the right
+  way up for the same reason the iPod touch's is.
+- **Transforms baked, not wrapped.** A root rotation would have been one line, and it would have broken touches:
+  the loader reads `displayBounds` in the display mesh's **own** space, so with the model turned only at the root,
+  the quad's local height would still be along z, `extents.y` would be zero, and every touch would divide by it.
+  Baking into the points makes local equal world, which is what the other five do.
+
+Sizes come out right: 60.8 x 115.8 x 11.9 mm against Apple's 61 x 115 x 11.6, a 49.9 x 74.8 mm display at exactly
+320:480. Credited in `Models/M68-CREDITS.txt`, which ships inside the app because CC BY asks for the attribution
+to travel with the work.
+
+**Unverified, and it has to be said:** there is no GPU here and no RealityKit, so this model has never been
+rendered. Everything above is geometry read out of the file and compared against the models that work. If it is
+wrong it will look wrong, not crash -- and if RealityKit refuses it outright, the loader already falls back to
+With Device with the message it has always had. The Mac app reads the same `art.model`, so it gets the 3D iPhone
+2G too; that was not asked for and is a side effect of there being one wiring for both.
+
+The materials are Purplish's Blender ones, not named the way `tune()` expects (`Black_glass`, `glyph`,
+`frameDark`), so none of the per-model finish tuning applies to it. It will not look quite like the others.
+
+### Audio: patch 0058 has been measuring a branch this guest never takes
+
+Two music sessions with audible output and 378 ms buffered, and the only `[amc]` lines in either report are the
+two one-shots. The transfer line patch 0058 was written for **has never appeared in any report ever taken**.
+
+It counts inside `amc_xfer_run`, and `amc_xfer_run` only runs when the driver collects frames with engine 0 jobs.
+iPhone OS 2 doesn't. The path it uses is `amc_decode_publish`, writing each frame straight into its slot in guest
+memory, and nothing there was counted at all. We read the silence of a dead branch as nothing happening.
+
+**Patch 0070** moves the counting to the live path, and asks something worth asking now that the sound is audible
+and wrong: a frame goes into a slot of `d->capacity` bytes with the sample count beside it, and when a frame is
+shorter than its slot **the rest of that slot still holds the previous frame**. A driver that plays the slot
+rather than the count hears old audio spliced onto new, every frame — which is what crunchy sounds like. The line
+now gives both sizes, so the next music run settles it, alongside patch 0066's WAV of the same samples.
+
+### And a fifth: two statements of the same fact, contradicting each other, three feet apart
+
+```
+[gles] 1080 frames; ... (1026 to the drawable, 0 offscreen)
+[gles] offscreen fb 1 after 2 draws -> mean rgba 121,117,101,255
+[gles] offscreen fb 2 after 2 draws -> mean rgba 73,75,77,255
+```
+
+Zero offscreen draws, and three offscreen framebuffers reporting theirs, in the same stretch of log.
+`draws_drawable` and `draws_offscreen` were fields of `GLESHost`, and `gh` is whichever context is current — so
+the 60-frame line reported the **presenting context's** draws under a heading that reads as the frame's. One
+context and they're the same thing; Office Jerk has four. **Patch 0071** makes them process-wide, which is what
+the heading always claimed.
+
+### A third diagnostic found stating something untrue
+
+```
+175.0s  run  29.6%  halt   2.4%  io  65.9% (bql  0.2% cpu  0.7%)
+        long 16008 (halted 16008 stopped 0 other 0)
+```
+
+Two thirds of the iPod touch 2G's wall clock lands in **io**, which reads as the emulator grinding through device
+work. It isn't. It used **0.7% of a core** during that time, and **every one of those 16008 long waits found
+`cpu->halted` set on waking**. The guest was asleep in WFI. A halt figure of 2.4% sitting beside a long-wait
+breakdown of 100% halted — two numbers that cannot both be right, in the same line, unread.
+
+```
+568.3s  run  83.5%  halt   0.0%  io  25.6% (bql  0.2% cpu 189392.3%)
+```
+
+The second is arithmetic. `thread_cpu_ns()` returned 0 when `CLOCK_THREAD_CPUTIME_ID` refused, 0 became the mark,
+and every interval after it added the thread's **entire lifetime** instead of the slice just waited. Compounded,
+that is twelve days of CPU inside nine minutes of wall clock — on the same build that printed a sane 0.7% on the
+other device.
+
+**Patch 0069** attributes the wait by `cpu->halted` at the moment it ends, returns -1 from `thread_cpu_ns()` when
+the clock refuses and skips the interval unless both ends are real, and moves the long-wait breakdown out of the
+`io` branch — left where it was, `halted` would have become dead the moment the fix above started catching halts,
+and a breakdown that always reads zero is worse than none.
+
+That makes three in a week: drawable readings that called every frame black, a speed figure wrong by thirty times,
+and now two thirds of a run filed under the wrong heading. Same shape each time — a number that cannot be true
+sitting next to one that can, and nobody reading them together. **The iPod touch is not I/O-bound. It is idle.**
+
+### Two ideas borrowed from Purplish
+
+[Purplish](https://github.com/olliemunday/Purplish) by Ollie Munday runs iPhone OS 1 through iOS 8 on a modern
+iPhone, with Siri, live Weather and Maps, Camera and Touch ID, and 64-bit guests on the 5s. It is a cousin of this
+project rather than a stranger — its GLES bridge still calls `ltm_pvrtc_decode`, so it descends from the same
+LightTouchMac code this port patches — and it solves two of our live problems more cleanly.
+
+**Written fresh, not copied: Purplish is GPL-3 and this tree is GPL-2.** The ideas are credited; the code is ours.
+
+**1. Ask the driver instead of reading its version string.** Everything here infers whether the host will draw
+compressed PVRTC — from the GL version string, the renderer string, which context is asking. Patches 0049, 0059
+and 0064 are each that inference being wrong in a different way, and **0049's test never matched at all for three
+updates while appearing to work**. Purplish just uploads one and reads `glGetError`: `GL_INVALID_ENUM` on a
+texture's first level means the format itself is refused, so stop offering it. One wasted upload, once, and no
+guessing.
+
+It does **not** replace patch 0065's 2 bpp rule, and they aren't alternatives: the 2 bpp failure raises no error
+at all — ANGLE accepts those uploads and draws them black. Error detection can't see that; the format rule can't
+see a driver that refuses everything. Different holes.
+
+**2. Ask the phone how much memory is left.** `GLES_MAX_GPU_BYTES` is a constant, and a constant can't know
+whether 320 MiB is cautious or reckless on the phone in hand. Kitten Cat dies on it while the process sits at
+1636 MB with thermal nominal, and from inside there's no way to tell whether that's the phone's limit or ours
+being timid. `os_proc_available_memory()` is iOS answering directly. The refusal now reports it and says which of
+the two it is — **if the next report shows hundreds of MiB still free at the moment of refusal, the cap is the
+bug and raising it is the fix.**
+
+### The chaining problem does not exist, and the speed line has been lying for weeks
+
+Patch 0057 was added to find out why `nothing to chain from` sat at 93%, on the assumption that block chaining was
+broken. **It isn't.** That number is the jump cache missing, and the misses are the loop returns:
+
+```
+568 s, six games, 7 December
+  lookups 5,226,640,384  (9.2 M/s)    jc-miss 319,950,033 = 6.1%
+    empty slot (cold)       96,541,223   30% of misses
+    another pc in the slot 223,459,567   70% of misses
+  loop dispatches 177,969,396          misses/dispatches 1.80
+```
+
+A block leaves by a patched direct jump or through the jump cache, and **neither returns to the main loop**. A
+miss does, and it arrives with nothing to chain from because an indirect jump has no patchable slot. So the 93%
+was never a fault — it is what a miss looks like from the loop's side.
+
+Which makes the real headline worse: **`0.62 Minsn/s` is wrong by about thirty times as a measure of speed.** It
+counts blocks dispatched from the loop, and the loop sees 313k a second while the jump cache serves 9.2 million.
+The contradiction was in the log the whole time — an emulated iPhone 4 cannot hold Infinity Blade at 34.7 fps
+while retiring six hundred thousand instructions a second. A footnote three lines down already said the figure was
+"a different thing" and it was not enough; an entire evening went into chasing a problem the numbers do not show.
+**Patch 0068** makes the line say what share the loop saw, the rate blocks really move at, and the miss rate.
+
+**Patch 0067** then acts on what the numbers do show. Seven misses in ten are a slot holding a *different* pc, not
+a cold one — contention, which is what a bigger cache fixes, and each one costs a trip round the loop. 16K → 32K
+entries. `TB_JMP_CACHE_BITS / 2` stays at 7, so the page-clear granularity and `tb_jmp_cache_clear_page` are
+untouched and only the page groups go 128 → 256. Every index of a saturated synthetic working set was hashed at
+14, 15 and 16 bits: in range at all three, with entries sharing a slot falling 98.5% → 89.0% → 67.6%. One bank per
+vCPU and these guests are single core, so it costs **6 MiB** against a process that sits at 1636 MB.
+
+This is the same lesson as the drawable readings: a diagnostic that can be read wrongly will be, and the cost gets
+paid in whole evenings.
+
+### The sound itself, in the report, at both ends of the chain
+
+iPhone OS 2 music decodes cleanly -- one failure in five minutes, one dry spell in three hundred seconds -- and
+still sounds crunchy. That is the signature of quantisation or a format mismatch, not of dropouts, so the fault is
+in what the samples **are**, not when they arrive. And nothing between the decoder and the speaker says a word: the
+PCM crosses guest memory, the guest's own audio driver, the emulated codec and QEMU's mixer, any of which can
+mangle it silently.
+
+A report taken while a guest is running now carries two WAVs, and only when there has been sound, so an ordinary
+report is the size it always was:
+
+- `audio-out-of-the-decoder.wav` -- what the AAC decoder produced (patch 0066)
+- `audio-out-of-the-mixer.wav` -- what the emulator finally handed the host
+
+If the first is clean and the second is not, the fault is downstream of the decoder. If the first is already wrong,
+it is the decoder's setup. Either way it can be **listened to** rather than argued about, which is a first for
+anything in this project.
+
+The ring and the WAV header were both mirrored in Python and checked before shipping: oldest-first, most recent
+window kept, a smaller caller buffer gets the newest, nothing uninitialised ever read, header parses as 16-bit PCM
+at the right rate and channel count with the samples intact.
+
+### The app-list entry, key by key instead of counted
+
+10.5's launch probe established that an installed app's binary is **never executed**, so the app list or whatever
+reads it is where the fault is, and the signature is not. But all the log said was a count -- *"iOS's own has 21
+keys, ours kept 16"* -- and a count cannot say **which**.
+
+It now reports the actual difference against an entry iOS wrote itself: keys iOS writes that we do not, keys whose
+value is a different type from iOS's, and keys we add that iOS does not. The four we fill in after shaping -- Path,
+Container, ApplicationType, EnvironmentVariables -- are named as such rather than reported missing.
+
+**Only the 4 bpp PVRTC pair may stay compressed.** With "Keep textures compressed" on, the 7 December session
+sorts itself perfectly by one variable:
+
+| app | 2 bpp | 4 bpp | drawable mean rgb | what it drew |
+|---|---|---|---|---|
+| Office Jerk | 0 | 354 | 107,107,108 … | correct |
+| Shadowgun | 0 | 74 | 37,32,24 … | correct |
+| NFL Pro 2013 | 17 | 7 | 5,7,10 | very dark |
+| Infinity Blade | 80 | 35 | 0,0,0 | black |
+
+The more 2 bpp a game uses, the less of it appears. The two that use none are correct; the one that is 70% 2 bpp is
+entirely black. No GL error is raised anywhere in the run, and our own byte counts are right for both widths -- a
+64x64 logs as 1024 bytes at 2 bpp and 2048 at 4 bpp, exactly as the formats specify. So whatever is wrong is past
+`glCompressedTexImage2D`, and the only lever on this side is which formats get handed over.
+
+**Patch 0065**: `0x8C00` and `0x8C02` may stay compressed; `0x8C01` and `0x8C03` are decoded however the setting is
+left. The format joins the level-0 decision so a 2 bpp chain decodes from level 0 down rather than splitting.
+
+The saving survives nearly whole, because the catalogue is mostly 4 bpp. **Kitten Cat Simulator -- the app this was
+wanted for, 357 textures, 1136 MiB decoded against a 320 MiB cap and still 568 MiB at 16 bits a pixel -- is 4 bpp
+for every single one**, so it keeps the full benefit. Office Jerk and Shadowgun keep theirs untouched. Infinity
+Blade and NFL Pro 2013 give theirs up for their 2 bpp artwork and get a picture instead.
+
+Patch 0064's warning did not fire in that session and Office Jerk rendered correctly, so either its ES 1.1 contexts
+are a separate group or they never draw the shared textures. Left alone rather than chased, since nothing is wrong.
+
 ## Halcyon 10.6
 
 **One toggle was driving two completely different things, and the safe one went down with the risky one.**

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 08:45:00 -0700
+Subject: [PATCH] ios: say what the speed line is not
+
+  [acct] this window: ... 0.62 Minsn/s  231153 blk/s (2.7 insn/blk)
+
+Read as the emulator's speed, which is how it has been read, that is
+wrong by about thirty times. Minsn/s and blk/s count blocks dispatched
+from the main loop, and almost nothing is dispatched from the main loop:
+in the same window the jump cache served 9.2 million lookups a second
+against the loop's 313 thousand.
+
+The contradiction was in the log the whole time. An emulated iPhone 4
+cannot hold Infinity Blade at 34.7 fps while retiring six hundred
+thousand instructions a second. A footnote three lines down already said
+the figure was "instructions over blocks dispatched from the loop, which
+is a different thing", and that was not enough: the headline number still
+reads as speed, and a whole evening went into chasing a chaining problem
+that the numbers do not show.
+
+So the line now says, in the same breath, what share of blocks the loop
+saw, what rate they really move at, and the miss rate that decides how
+much falls back to the loop.
+
+This follows the drawable readings: a diagnostic that can be read wrongly
+will be, and the cost is paid in whole evenings.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -376,6 +376,30 @@
+                     ends ? 100.0 * (it_acct_tb_end[1] - last_tb_end[1]) / ends : 0.0,
+                     ends ? 100.0 * (it_acct_tb_end[2] - last_tb_end[2]) / ends : 0.0,
+                     ends ? 100.0 * (it_acct_tb_end[3] - last_tb_end[3]) / ends : 0.0);
++            /*
++             * What the line above is NOT.
++             *
++             * Minsn/s and blk/s count blocks dispatched from the main loop, and almost nothing is. Execution
++             * leaves a block by a patched direct jump or through the jump cache, and neither comes back here --
++             * in the 7 December session the loop saw 313k blocks a second while the jump cache served 9.2
++             * million, thirty times as many. Reading 0.62 Minsn/s as the emulator's speed is wrong by about that
++             * factor, and it has been read that way: an iPhone 4 could not hold Infinity Blade at 34.7 fps while
++             * retiring six hundred thousand instructions a second.
++             *
++             * The lookup rate is what execution actually costs, so say it in the same breath, with the miss rate
++             * that decides how much of it falls back to the loop.
++             */
++            {
++                uint64_t lk = it_acct_lookups - last_lookups;
++                uint64_t ms = it_acct_jc_misses - last_jc_misses;
++
++                if (lk) {
++                    fprintf(stderr, "[acct]     of which the loop saw %.1f%%: blocks really move at "
++                            "%.1f M/s through the jump cache, missing %.1f%% of the time, and a miss is what "
++                            "sends one back round the loop\n",
++                            100.0 * blocks / lk, lk / span / 1e6, 100.0 * ms / lk);
++                }
++            }
+         }
+         last_now = now;
+         last_run_ns = acct_run_ns;

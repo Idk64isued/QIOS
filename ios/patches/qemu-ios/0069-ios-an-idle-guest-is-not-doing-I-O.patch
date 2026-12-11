@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 09:05:00 -0700
+Subject: [PATCH] ios: an idle guest is not doing I/O
+
+Two readings from the same line, one device each, both wrong.
+
+  175.0s  run  29.6%  halt   2.4%  io  65.9% (bql  0.2% cpu  0.7%)
+          long 16008 (halted 16008 stopped 0 other 0)
+
+Two thirds of the iPod touch 2G's wall clock lands in "io", which reads
+as the emulator grinding away on device work. It is not: it spent 0.7% of
+a core during that time, and every single one of those 16008 long waits
+found cpu->halted set on waking. The guest was asleep in WFI.
+
+acct_halted is taken from what cpu_exec() returned before the wait, which
+is the right idea and misses cases. cpu->halted at the moment the wait
+ends does not, and the long-wait breakdown had been quietly saying so all
+along -- 100% halted, next to a halt figure of 2.4%. Those two numbers
+cannot both be right and nobody read them together.
+
+  568.3s  run  83.5%  halt   0.0%  io  25.6% (bql  0.2% cpu 189392.3%)
+
+The second one is arithmetic. thread_cpu_ns() returned 0 when
+CLOCK_THREAD_CPUTIME_ID refused, 0 was then stored as the mark, and every
+interval after it added the thread's entire lifetime instead of the slice
+just waited. Compounded across a few hundred thousand iterations that is
+twelve days of CPU inside nine minutes of wall clock -- on the same build
+that printed a sane 0.7% on the other device. It now returns -1 and the
+interval is skipped unless both ends are real.
+
+The long-wait breakdown moves out of the "io" branch at the same time.
+Left where it was, "halted" would have become dead the moment the line
+above started catching halts, and a breakdown that always reads zero is
+worse than no breakdown.
+
+This is the third diagnostic in a week found to be stating something
+untrue -- after drawable readings that called every frame black, and a
+speed figure wrong by thirty times. The pattern is the same each time: a
+number that cannot be true sitting next to one that can, and nobody
+reading them together.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UGCtLRD1vYicb9wVRzGR7X
+---
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -207,12 +207,24 @@
+  * flushes arrive as async_run_on_cpu items and run right here) is eating the
+  * budget. The thread CPU clock tells them apart.
+  */
++/*
++ * This thread's CPU time, or -1 when the clock will not answer.
++ *
++ * It used to return 0 for that, and 0 is a legal-looking reading: the mark would be set to 0, and then every
++ * interval after it added the whole lifetime of the thread rather than the slice just waited. Compounded over a
++ * few hundred thousand iterations that is how the 7 December log came to report
++ *
++ *     568.3s  run  83.5%  halt   0.0%  io  25.6% (bql  0.2% cpu 189392.3%)
++ *
++ * -- twelve days of CPU inside nine minutes of wall clock, on the same build that reported a sane 0.7% on the
++ * other device. A percentage that can print 189392 is not a diagnostic.
++ */
+ static int64_t thread_cpu_ns(void)
+ {
+     struct timespec ts;
+ 
+     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) {
+-        return 0;
++        return -1;
+     }
+     return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+ }
+@@ -457,24 +469,45 @@
+         if (it_acct_on) {
+             int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+             if (acct_io_mark) {
+-                if (acct_halted) {
++                /*
++                 * Halted, or asleep for a reason the exec's return did not carry.
++                 *
++                 * acct_halted comes from what cpu_exec() returned before the wait, which is the right idea and
++                 * misses cases: the 7 December iPod touch session put 66.4% of its wall clock in "io" while
++                 * every single one of its 16679 long waits reported cpu->halted on waking, and spent 0.7% of a
++                 * core doing it. Two thirds of the run read as device work and was the guest asleep.
++                 *
++                 * "io" should mean the emulator is busy outside the execution loop. Sleeping in WFI is not that,
++                 * and calling it that turns an idle guest into a performance alarm.
++                 */
++                bool was_halted = acct_halted || cpu->halted;
++
++                if (was_halted) {
+                     acct_halt_ns += now - acct_io_mark;
+                 } else {
++                    int64_t cpu_now = thread_cpu_ns();
++
+                     acct_io_ns += now - acct_io_mark;
+-                    acct_io_cpu_ns += thread_cpu_ns() - acct_io_cpu_mark;
+-                    /*
+-                     * Only long waits matter, and the reason has to be sampled
+-                     * right after waking or it has already been cleared.
+-                     */
+-                    if (now - acct_io_mark > 2000000) {
+-                        acct_long++;
+-                        if (cpu->halted) {
+-                            acct_why_halted++;
+-                        } else if (!runstate_is_running()) {
+-                            acct_why_stopped++;
+-                        } else {
+-                            acct_why_other++;
+-                        }
++                    /* Both ends have to be real, or the interval is the thread's whole life (see above). */
++                    if (cpu_now >= 0 && acct_io_cpu_mark >= 0) {
++                        acct_io_cpu_ns += cpu_now - acct_io_cpu_mark;
++                    }
++                }
++                /*
++                 * Long waits, counted whichever bucket the time went to. Keeping this inside the "io" branch
++                 * would have made "halted" dead the moment the line above started catching halts, and a
++                 * breakdown that always reads zero is worse than no breakdown.
++                 *
++                 * The reason has to be sampled right after waking or it has already been cleared.
++                 */
++                if (now - acct_io_mark > 2000000) {
++                    acct_long++;
++                    if (was_halted) {
++                        acct_why_halted++;
++                    } else if (!runstate_is_running()) {
++                        acct_why_stopped++;
++                    } else {
++                        acct_why_other++;
+                     }
+                 }
+                 acct_io_mark = 0;

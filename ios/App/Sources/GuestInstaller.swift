@@ -280,9 +280,22 @@ extension GuestAgent {
         folders.append(appPath)
         let walked = Self.walk(bundle: bundle, appPath: appPath, executable: executable)
         folders += walked.folders
-        let files = walked.files
+        var files = walked.files
         let skipped = walked.skipped
         if skipped > 0 { log("Skipped \(skipped) link(s) in the bundle") }
+
+        // 3b. iTunesMetadata.plist, which a store copy of an app carries at the top of its container and which we
+        // have never written. On iPhone OS 2.2.1 there is no installd at all -- itunesstored is the installer --
+        // and it opens exactly this file, per container, and gets "No such file or directory". On iOS 6 every
+        // built-in /Applications/<App>.app is probed for one as well. Which keys are read is not known, so this is
+        // the small set a real one always carries, taken from the bundle being installed rather than invented;
+        // identifiers we would have to make up (itemId, artistId) are left out. A file that did not exist before.
+        if let c = container, let extra = Self.iTunesMetadata(
+            info: info, display: display, bundleID: bundleID, container: c, in: work)
+        {
+            files.append(extra)
+            log("Wrote iTunesMetadata.plist beside the app")
+        }
         let totalBytes = max(1, files.reduce(0) { $0 + $1.size })
 
         // 4. The helper.
@@ -1102,7 +1115,58 @@ extension GuestAgent {
         let kept = info.filter { wanted.contains($0.key) }
         log("App list entry: shaped like iOS's own (\(template.keys.count) keys: "
             + template.keys.sorted().joined(separator: ", ") + "). Ours: \(info.count) keys in, \(kept.count) kept.")
+        log(entryDifference(ours: kept, theirs: template))
         return kept
+    }
+
+    /// Our app-list entry set beside one iOS wrote itself, key by key.
+    ///
+    /// A count was all this said before -- "21 keys, ours kept 16" -- and a count cannot say WHICH, which is the
+    /// only part that matters now. 10.5's launch probe established that the binary is never executed, so the app
+    /// list or whatever reads it is where the fault is and the signature is not; a key iOS writes that we do not,
+    /// or one whose value is a different type from the one iOS uses, is the most likely reason the launch never
+    /// gets as far as exec.
+    ///
+    /// Four of these are filled in after shaping -- Path, Container, ApplicationType, EnvironmentVariables -- so
+    /// they are named rather than reported missing, since at this point they legitimately are.
+    static func entryDifference(ours: [String: Any], theirs: [String: Any]) -> String {
+        let addedLater: Set<String> = ["Path", "Container", "ApplicationType", "EnvironmentVariables"]
+        func kind(_ v: Any) -> String {
+            switch v {
+            case is String: return "string"
+            case is NSNumber where (v as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } == true:
+                return "boolean"
+            case is NSNumber: return "number"
+            case is [Any]: return "array"
+            case is [String: Any]: return "dictionary"
+            case is Data: return "data"
+            case is Date: return "date"
+            default: return "\(type(of: v))"
+            }
+        }
+        let missing = theirs.keys.filter { ours[$0] == nil && !addedLater.contains($0) }.sorted()
+        let later = theirs.keys.filter { ours[$0] == nil && addedLater.contains($0) }.sorted()
+        let extra = ours.keys.filter { theirs[$0] == nil }.sorted()
+        let mismatched = ours.keys.compactMap { key -> String? in
+            guard let mine = ours[key], let yours = theirs[key] else { return nil }
+            let a = kind(mine), b = kind(yours)
+            return a == b ? nil : "\(key) (ours \(a), theirs \(b))"
+        }.sorted()
+
+        var parts: [String] = []
+        parts.append(missing.isEmpty
+            ? "nothing iOS writes is missing from ours"
+            : "iOS writes these and we do not: " + missing.joined(separator: ", "))
+        if !later.isEmpty {
+            parts.append("filled in after this point: " + later.joined(separator: ", "))
+        }
+        if !mismatched.isEmpty {
+            parts.append("different type from iOS's: " + mismatched.joined(separator: ", "))
+        }
+        if !extra.isEmpty {
+            parts.append("ours has these and iOS's does not: " + extra.joined(separator: ", "))
+        }
+        return "App list entry vs iOS's own: " + parts.joined(separator: "; ")
     }
 
     /// Mends the code signature of every Mach-O in the bundle whose pages no longer match it -- on iPhone OS 2,
@@ -1219,6 +1283,28 @@ extension GuestAgent {
     typealias BundleFile = (local: URL, guest: String, size: Int, executable: Bool)
 
     /// The bundle's folders and files, as guest paths under `appPath` (links are skipped: the agent can't make them).
+    /// The container's `iTunesMetadata.plist`, written into `work` and returned as one more file to upload.
+    /// Returns nil if it cannot be serialized or written, which is never fatal: the install carries on without it.
+    nonisolated static func iTunesMetadata(
+        info: [String: Any], display: String, bundleID: String, container: String, in work: URL
+    ) -> BundleFile? {
+        var meta: [String: Any] = [
+            "kind": "software",
+            "fileExtension": "ipa",
+            "softwareVersionBundleId": bundleID,
+            "bundleDisplayName": display,
+            "itemName": display,
+            "playlistName": display,
+        ]
+        if let short = info["CFBundleShortVersionString"] as? String { meta["bundleShortVersionString"] = short }
+        if let version = info["CFBundleVersion"] as? String { meta["bundleVersion"] = version }
+        let url = work.appendingPathComponent("iTunesMetadata.plist")
+        guard let data = try? PropertyListSerialization.data(
+            fromPropertyList: meta, format: .xml, options: 0), (try? data.write(to: url)) != nil
+        else { return nil }
+        return (url, container + "/iTunesMetadata.plist", data.count, false)
+    }
+
     nonisolated static func walk(bundle: URL, appPath: String, executable: String)
         -> (folders: [String], files: [BundleFile], skipped: Int)
     {

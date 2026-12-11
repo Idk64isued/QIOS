@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 11:45:00 -0700
+Subject: [PATCH] ios: a charger that changes without a cable edge tells nobody
+
+Purplish's iOS 6.1.3 log on the same board we run 6.1.3 on settles how
+the battery actually reaches the screen:
+
+  [iokit] add_notification(IOServiceFirstMatch,
+          {IOProviderClass: IOPMPowerSource}) -> 1 now
+  [iokit] add_interest_notification(AppleD1815PMUPowerSource,
+          IOGeneralInterest) by pid 163        <- SpringBoard
+  [iokit] battery status change -> 5 interest client(s)
+
+Thirteen processes take IOGeneralInterest on that power source on the
+iPhone 4, SpringBoard among them, and the same shape appears on iPhone
+OS 2.2.1 with its own PMU (ApplePCF50635PMUPowerSource, four listeners).
+So the lock screen's charge art is drawn because something told
+SpringBoard, not because SpringBoard looked.
+
+Our side already raises the PMU's charger0 vector on a cable edge, and
+this comment in the model is exactly right about what that buys:
+
+  charger0 (the LTC4099) has interrupts = 0x28, and its handler re-reads
+  STAT and calls power_supply_change on the power source
+
+But a cable edge is not the only way the charge state changes.
+ipad1_battery_update sets the LTC4099's charge bits and the gas gauge's
+and raises nothing, so when the port's grant goes away, or the battery
+fills up, the charger and the gauge say one thing and the power source
+goes on publishing whatever it last read, until something unrelated
+makes it look again. That is the shape of "the charger fix shows
+nothing on 4.3.5": the state was set and never announced.
+
+So: a charger-only event, raised on the transition.
+s5l8930_d1815_charger_event sets charger0 and nothing else -- event A
+bit 3 stays clear, because nothing was plugged or unplugged and the USB
+arbitrator has no reason to re-run cable detection.
+
+Unverified on a device: there is no phone in the build that made this.
+What is verified is that it applies clean, that the transition is
+computed once rather than three times, and that the initial state
+(usb_cable false, usb_charger true, so not charging) matches the zero
+was_charging starts at, so a fresh machine raises nothing.
+
+--- a/hw/arm/s5l8930_i2c.c
++++ b/hw/arm/s5l8930_i2c.c
+@@ -529,6 +529,24 @@
+     d1815_update_irq(s);
+ }
+ 
++/*
++ * The charger's own state changed with no cable edge behind it: the port's
++ * grant was taken away or given, or the battery reached full. charger0's
++ * handler is the one that re-reads STAT and calls power_supply_change, and
++ * that call is what makes AppleD1815PMUPowerSource publish again -- which is
++ * what SpringBoard and configd are waiting on, both holding IOGeneralInterest
++ * on the power source. Event A bit 3 is deliberately left alone here: nothing
++ * was plugged in or pulled out, and saying otherwise would send the USB
++ * arbitrator re-running cable detection for no reason.
++ */
++void s5l8930_d1815_charger_event(DeviceState *dev)
++{
++    S5L8930D1815State *s = S5L8930_D1815(dev);
++
++    s->regs[PMU_EVENT + (PMU_VEC_CHARGER0 >> 3)] |= 1u << (PMU_VEC_CHARGER0 & 7);
++    d1815_update_irq(s);
++}
++
+ /* QEMU's RTC (-rtc base=, clock=), in Unix seconds: the host's UTC by default. */
+ static int64_t d1815_rtc_clock(void)
+ {
+--- a/include/hw/arm/s5l8930.h
++++ b/include/hw/arm/s5l8930.h
+@@ -185,6 +185,7 @@
+  * PMU wake event and raises its IRQ line. */
+ void s5l8930_d1815_button(DeviceState *dev, bool hold, bool down);
+ void s5l8930_d1815_usb_cable_event(DeviceState *dev);
++void s5l8930_d1815_charger_event(DeviceState *dev);
+ /* Battery voltage the PMU ADC reports (mux 4); the level SpringBoard shows. */
+ void s5l8930_d1815_set_vbat(DeviceState *dev, unsigned mv);
+ /* A USB host on the dock connector: its 15 kOhm pull-downs hold D+/D- near 0 V, which is what
+--- a/hw/arm/ipad1.c
++++ b/hw/arm/ipad1.c
+@@ -409,6 +409,7 @@
+     DeviceState *display;                /* its dart2 also serves the scaler */
+     int pwroff_phase, pwroff_step, pwroff_orient;
+     bool usb_charger;                    /* the port grants charge current */
++    bool was_charging;                   /* last state the PMU was told about (ipad1_battery_update) */
+     Chardev *gauge;
+ };
+ 
+@@ -2152,15 +2153,30 @@
+ 
+ static void ipad1_battery_update(IPad1MachineState *s)
+ {
++    bool charging;
++
+     if (!s->pmu) {
+         return;
+     }
++    charging = ipad1_battery_charging(s);
+     s5l8930_d1815_set_vbat(s->pmu, 3500 + lround(s->battery_level * 6.35));
+     if (s->ltc) {
+-        s5l8930_ltc4099_set_charging(s->ltc, ipad1_battery_charging(s));
++        s5l8930_ltc4099_set_charging(s->ltc, charging);
+     }
+     if (s->gauge) {
+-        s5l8930_hdq_set_battery(s->gauge, lround(s->battery_level), ipad1_battery_charging(s));
++        s5l8930_hdq_set_battery(s->gauge, lround(s->battery_level), charging);
++    }
++    /*
++     * Setting the charger's bits is not the same as telling anyone. Only a
++     * cable edge raised a PMU event, so a change that happened without one --
++     * the port's grant going away, the battery filling up -- left the LTC4099
++     * and the gauge saying one thing while the power source went on publishing
++     * the last thing it had read, until something else made it look. Raise
++     * charger0 on the transition and the handler re-reads STAT for us.
++     */
++    if (charging != s->was_charging) {
++        s->was_charging = charging;
++        s5l8930_d1815_charger_event(s->pmu);
+     }
+ }
+ 

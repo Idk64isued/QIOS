@@ -18,6 +18,9 @@ import os
 /// pace: a time-pitch unit plays a little slower (same pitch) while the buffer is below its target and back at full
 /// speed once it recovers, which turns "stop, start, stop" into sound that is a touch slow but continuous.
 final class AudioPlayer: @unchecked Sendable {
+    /// The live one, so a report can ask it for the sound it has been playing. Only ever one.
+    static weak var shared: AudioPlayer?
+
     private let qemu: QemuRuntime
     private let engine = AVAudioEngine()
 
@@ -250,9 +253,69 @@ final class AudioPlayer: @unchecked Sendable {
         }
     }
 
+    /// The last ten seconds the emulator's mixer handed over, for a report to write out as a WAV.
+    ///
+    /// The far end of the sound chain, and the pair to QemuRuntime.decodedAudioWAV(), which is the near end. The
+    /// decoder's output is known to be clean -- one failure in a five-minute run -- and the music is still crunchy,
+    /// so the fault is somewhere in guest memory, the guest's audio driver, the emulated codec or the mixer, none
+    /// of which says anything. Looking at both ends tells us which half to open up, and this is a thing that can
+    /// be looked at rather than reasoned about.
+    private var tap = [Int16](repeating: 0, count: 44100 * 2 * 10)
+    private var tapHead = 0
+    private var tapUsed = 0
+
+    /// What the mixer has handed over lately, as a WAV. nil before anything has played.
+    func capturedMixerWAV() -> Data? {
+        os_unfair_lock_lock(lock)
+        // Down to a whole number of stereo frames, so the WAV never ends on half a frame.
+        let used = tapUsed & ~1, head = tapHead
+        var pcm = [Int16](repeating: 0, count: used)
+        if used > 0 {
+            let start = (head + tap.count - used) % tap.count
+            for i in 0..<used { pcm[i] = tap[(start + i) % tap.count] }
+        }
+        os_unfair_lock_unlock(lock)
+        guard used > 0 else { return nil }
+        let bytes = pcm.withUnsafeBufferPointer { Data(buffer: $0) }
+        return Self.wav(bytes, rate: 44100, channels: 2)
+    }
+
+    /// Wraps interleaved S16 little-endian samples in a WAV header.
+    static func wav(_ pcm: Data, rate: UInt32, channels: UInt32) -> Data {
+        var out = Data()
+        func le32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+        func le16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+        let byteRate = rate * channels * 2
+        out.append(contentsOf: Array("RIFF".utf8)); le32(UInt32(36 + pcm.count))
+        out.append(contentsOf: Array("WAVEfmt ".utf8)); le32(16)
+        le16(1)                                   // PCM
+        le16(UInt16(channels)); le32(rate); le32(byteRate)
+        le16(UInt16(channels * 2))                // block align
+        le16(16)                                  // bits a sample
+        out.append(contentsOf: Array("data".utf8)); le32(UInt32(pcm.count))
+        out.append(pcm)
+        return out
+    }
+
     private func enqueue(_ samples: UnsafePointer<Int16>, count incoming: Int) {
         guard incoming > 0 else { return }
         os_unfair_lock_lock(lock)
+        // Two block copies rather than a modulo per sample: this runs on the path that feeds the audio unit, for
+        // every sample the emulator produces, and the thing it was added to help diagnose is a sound problem.
+        // Exactly the same ring as writing one sample at a time, including where the head lands: keep the last
+        // `kept` samples, starting at the slot the per-sample loop would have started them at.
+        let kept = min(incoming, tap.count)
+        let start = ((tapHead + incoming - kept) % tap.count + tap.count) % tap.count
+        let first = min(kept, tap.count - start)
+        tap.withUnsafeMutableBufferPointer { ring in
+            let src = samples + (incoming - kept)
+            ring.baseAddress!.advanced(by: start).update(from: src, count: first)
+            if first < kept {
+                ring.baseAddress!.update(from: src + first, count: kept - first)
+            }
+        }
+        tapHead = (tapHead + incoming) % tap.count
+        tapUsed = min(tapUsed + incoming, tap.count)
         // Never hold more than the ring: drop the oldest to make room.
         let overflow = count + incoming - capacity
         if overflow > 0 {

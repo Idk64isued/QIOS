@@ -12,8 +12,8 @@ import UIKit
 /// it back up. Its Home and Sleep/Wake buttons work. The special trick (Device › Special trick) is the Mac's: a 360
 /// double kickflip with its chime.
 ///
-/// Models ship for the iPod touch 1G, 2G (and 3G, the same chassis) and 4G, the iPhone 3GS and the iPad; the iPhone
-/// and iPhone 4 have none, and show With Device instead. RealityKit's model loading and texture turns need iOS 18.
+/// Models ship for the iPod touch 1G, 2G (and 3G, the same chassis) and 4G, the iPhone, the iPhone 3GS and the
+/// iPad; the iPhone 4 has none, and shows With Device instead. RealityKit's model loading and texture turns need iOS 18.
 enum DeviceModel3D {
     /// The bundled model for a board, if it has one (and this phone can show it).
     static func url(for board: Board?) -> URL? {

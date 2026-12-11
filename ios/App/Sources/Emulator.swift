@@ -232,6 +232,7 @@ final class Emulator: ObservableObject {
             }
             watchLifecycle(qemu)
             audio = AudioPlayer(qemu: qemu)
+            AudioPlayer.shared = audio      // so a report can ask it for the sound it has been playing
             audio?.start()
             if resumed { retireSnapshot(snaps, qemu: qemu) }
             // Start the guest agent bridge — it probes once the emulator is running.

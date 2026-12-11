@@ -172,13 +172,19 @@ get that far — the app list or LaunchServices is the place to look, not the si
 aimed at the wrong thing. Separately, there is no installd launchd job on 2.2.1 at all, so the AppSync insertion
 route does not exist on that version.
 
-**Speed — the dispatch loop is doing the work, and the reason is not yet measured.** 2.5 to 4.0 guest instructions
-per dispatched block across every app in every report (5.9 in a translated one), and 93.3% of returns to the loop
-have nothing to chain from. Wipeout 2 runs 1.6 Minsn/s at 650,000 blocks a second for 2-7 fps; Minecraft PE runs
-0.8-1.2 for 44. Patch 0057 adds the one measurement that was missing -- whether a branch could be given a chainable
-exit at all, and if not, whether it was CF_NO_GOTO_TB or a branch leaving its block's page. Until that line exists,
-do not change anything here: the `NORETURN 81%` figure that looked like the answer counts gen_goto_tb's healthy
-path and its unhealthy one as the same thing.
+**Speed — the chaining question is closed, and it was a measurement error.** `nothing to chain from 93%` was
+never a fault: a block leaves by a patched direct jump or through the jump cache, neither returns to the main
+loop, and a cache miss is the thing that does — arriving with nothing to chain from because an indirect jump has
+no patchable slot. The misses and the loop returns are the same quantity (320M against 178M in 568 s).
+
+Worse, `Minsn/s` counts only loop dispatches and so understates execution by roughly thirty times. An emulated
+iPhone 4 cannot hold Infinity Blade at 34.7 fps at 0.62 Minsn/s; the jump cache was serving 9.2 M lookups a second
+in the same window. 10.6.1 makes the line say so (patch 0068).
+
+What the numbers do show is contention: 70% of misses are a slot holding a different pc rather than a cold one, so
+patch 0067 takes the jump cache from 16K to 32K entries for 6 MiB. The next session's `jc-miss` percentage says
+whether it was worth it. If it drops and nothing feels faster, the remaining cost is elsewhere and the honest next
+step is counting instructions actually retired rather than inferring from the loop.
 
 **PVRTC — the native passthrough is ours, and upstream does not do it.** Upstream decodes PVRTC on the CPU in
 every case, because no GL outside iOS has it. Our toggle hands it to the host compressed instead, and the
@@ -299,9 +305,16 @@ question we are stuck on, we know where it got to.
   *harder* CPU than the A4 we are slow on, running well. If we ever weigh dynarmic against QEMU's TCG, start here.
   **Worth knowing for our own open question:** its own log (6 December, 0.2.0, n41ap) shows it running on **ANGLE**
   -- `[gles-angle] context api=2 renderer=Apple A18 Pro GPU version=OpenGL ES 3.0 Metal - 105` -- through the same
-  qemu-ios guest shim we use (`contrib/gles-public`, 508 gl exports), and still decoding PVRTC on the CPU with the
-  PowerVR Native SDK. So the one other project on ANGLE did not crack native PVRTC either; it decodes, like
-  upstream. That is the context for `ios/notes/angle-pvrtc.md`.
+  qemu-ios guest shim we use (`contrib/gles-public`, 508 gl exports). It was reported here as "still decoding PVRTC
+  on the CPU with the PowerVR Native SDK ... the one other project on ANGLE did not crack native PVRTC either",
+  and **that is out of date and was already out of date when gles-host.c was fixed**: their log says
+  `[gles-pvrtc] ES3 host context has GL_IMG_texture_compression_pvrtc: PVRTC stays compressed`, and 10 December's
+  logs show a PVRTC-heavy game (DespicableMe, whose own build log prints `PVRTC_COMPRESSION`) rendering on it. So
+  native PVRTC passthrough works for somebody else on ANGLE's **ES 3.0** context. Patch 0059 already acts on this
+  -- it refuses the emulated ES 1.1 context by version number rather than by the "ES-CM" phrase ANGLE writes in
+  some builds and not others -- and the reasoning is in gles-host.c beside the check. This paragraph had gone on
+  saying the opposite, which is the kind of stale note that gets a day spent re-deriving something the code
+  already knows. Context for `ios/notes/angle-pvrtc.md`.
   Its presentation is `present by IOSurface`, with `CoreAnimation composites through the host`: each CA layer is a
   host IOSurface (640x1136 for the screen, smaller ones per layer) rather than one emulated framebuffer. That is
   an HLE-only route -- we model the display controller, so we get one framebuffer -- and not portable to us
@@ -326,6 +339,10 @@ question we are stuck on, we know where it got to.
   instruction coverage, and the failure mode is the app dying, not the device misbehaving.
   Also worth copying cheaply: it sizes its JIT cache from the host's RAM (`JIT cache 384 MB (Automatic; RAM
   7.5 GB)`), where our translation cache is a fixed default with a manual picker.
+  **The one thing actually taken from it is not code.** Its 3D iPhone 2G is Sketcher's Sketchfab model under
+  CC BY 4.0, which only asks for credit, so unlike their source it can live here: converted to this tree's model
+  conventions and shipped as `Models/M68.usdz` in 10.6.1 (`Models/M68-CREDITS.txt`). Their iPhone 4 model has no
+  credits file and no stated licence -- 15 of their 17 models have none -- so it stays where it is.
   A6 matters to us directly: our catalog already lists n42 (iPhone 5, 10.3.4) and FirmwareKit already carries A6
   pieces (`A6GuestAssets.swift`, `A6RestoreStream.swift`), so the board is not starting from nothing.
 - **kazin1898/iPhonEmu** -- a qemu-ios fork adding the iPhone 4S (n94ap, A5/S5L8940X) in about 90 commits and 5,250

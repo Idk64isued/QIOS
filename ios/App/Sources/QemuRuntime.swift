@@ -169,6 +169,26 @@ final class QemuRuntime: @unchecked Sendable {
         return Int((objects + buffers) >> 20)
     }
 
+    /// The last few seconds the AAC decoder produced, as a WAV (qemu-ios patch 0066).
+    ///
+    /// The first of two taps on the sound. iPhone OS 2 music decodes cleanly and still sounds crunchy, and nothing
+    /// between the decoder and the speaker is instrumented -- the PCM crosses guest memory, the guest's own audio
+    /// driver, the emulated codec and QEMU's mixer, any of which could be mangling it. This is what came out of
+    /// the decoder, before all of that; `AudioPlayer.capturedMixerWAV()` is what came out of the far end. Whichever
+    /// one is already wrong says which half to look at.
+    ///
+    /// nil on an emulator built before that patch, or when nothing has been decoded.
+    func decodedAudioWAV() -> Data? {
+        typealias Fn = @convention(c) (UnsafeMutablePointer<UInt8>?, Int,
+                                       UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<UInt32>?) -> Int
+        guard let f = optionalSym("qemu_ios_amc_decoded_pcm", Fn.self) else { return nil }
+        var rate: UInt32 = 0, channels: UInt32 = 0
+        var pcm = [UInt8](repeating: 0, count: 44100 * 2 * 2 * 10)
+        let n = pcm.withUnsafeMutableBufferPointer { f($0.baseAddress, $0.count, &rate, &channels) }
+        guard n > 0, rate > 0, channels == 1 || channels == 2 else { return nil }
+        return AudioPlayer.wav(Data(pcm.prefix(n)), rate: rate, channels: channels)
+    }
+
     /// The emulated device's RAM in MB -- 512 on an iPhone 4, 128 on an iPod touch 2G (qemu-ios patch 0051).
     /// 0 until the machine is up, nil on an emulator built before that patch.
     ///
